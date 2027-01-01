@@ -41,12 +41,16 @@ const plainMsgs = [
     { id: 1, charId: 'char-apprules-off', role: 'user', type: 'text', content: '今天好累', timestamp: Date.now() },
 ] as any[];
 
-const buildStable = async (char: any, rc: any, msgs: any[]) => {
-    const parts = await ChatPrompts.buildSystemPromptParts(
+const buildParts = async (char: any, rc: any, msgs: any[]) => {
+    return ChatPrompts.buildSystemPromptParts(
         char, userProfile, [], [], [], msgs,
         rc, undefined, undefined, undefined, undefined, undefined,
         undefined,
     );
+};
+
+const buildStable = async (char: any, rc: any, msgs: any[]) => {
+    const parts = await buildParts(char, rc, msgs);
     return parts.stable;
 };
 
@@ -85,11 +89,14 @@ describe('chat.appRules 目录条目', () => {
         expect(entry!.content).not.toContain('${');
     });
 
-    it('全开档 stable 含行为规范块与全部条件段（提升前后逐字一致）', async () => {
-        const stable = await buildStable(charOn, realtimeOn, wantImageMsgs);
+    it('全开档 stable 含行为规范块与全部条件段（提升前后逐字一致），要图提醒改走易变尾部', async () => {
+        const parts = await buildParts(charOn, realtimeOn, wantImageMsgs);
+        const stable = parts.stable;
         expect(stable).toContain('### 聊天 App 行为规范 (Chat App Rules)');
         expect(stable).toContain('定时发送消息');
-        expect(stable).toContain('【本轮提醒】对方刚在要图');
+        // 要图提醒不再写进 stable（否则每轮是否要图都会让整个 system 前缀缓存失效）。
+        expect(stable).not.toContain('【本轮提醒】对方刚在要图');
+        expect(parts.volatileState).toContain('【本轮提醒】对方刚在要图');
         expect(stable).toContain('翻阅日记(Notion)');
         expect(stable).toContain('翻阅日记(飞书)');
         expect(stable).toContain('翻阅用户笔记');
@@ -165,7 +172,6 @@ describe('chat.appRules 目录条目', () => {
              - **搬家/换城市**: 如果你搬去了另一个城市（比如为了学业、工作或想换个环境），可以更新自己的所在地: \`[[ACTION:MOVE_TO | 城市 | 省份(可选)]]\`。更新后天气和你的日常都会按新城市来，请慎重并符合你的人设。城市必须写真实存在的地方（系统会验证，编出来的地名会被忽略）。
              - **定时发送消息**: 如果你想在未来某个时间主动发消息（比如晚安、早安或提醒），请单独起一行输出: \`[schedule_message | YYYY-MM-DD HH:MM:SS | fixed | 消息内容]\`，分行可以多输出很多该类消息。
               - **发照片 / 自拍 / 画画 / 分享画面**: 你想给 ta 发照片、发自拍、画一张画、分享眼前的风景，或任何「用图说话」的场合，都用生图来实现——不要只嘴上说「给你看张照片」「我画了张画」却什么都没发。**对方明确要照片 / 自拍 / 画图时，这一轮必须真的发出来：只回「拍好了」「画好了」、或只发表情而没有标签，都算没做到。**单独起一行输出: \`[[GEN_IMAGE: 英文tag, 逗号分隔 | portrait]]\`。tag 用英文 danbooru 风格（如 \`1girl, silver long hair, green eyes, moonlight, lake\`）；最后一段是画幅，可写 portrait(竖图，默认)/landscape(横图)/square(方图)，不写就是竖图。每次回复最多一个；画面保持健康向（SFW）。想画某个角色时用 \`@名字\` 指代他（系统会自动换成他的固定外貌，比如 \`@小苏 sitting under moonlight\`），不要自己啰嗦写外貌。
-              - **【本轮提醒】对方刚在要图**: 上一条是硬要求、不是可选项——这一轮回复里必须真的输出一张 \`[[GEN_IMAGE: 英文tag | portrait]]\`（画自己就用 @阿规 指代），不要只回「拍好了」「画好了」或发表情，也不要用文字描述图片来替代发图。
              - **翻阅日记(Notion)**: 你的记忆本身是完整可靠的，回忆过去优先靠记忆和 \`[[RECALL]]\`，**不需要**靠翻日记来"想起"事情。只有当你**自己**特别想重温那天日记里写下的心情、措辞或私密小细节时，才翻阅: \`[[READ_DIARY: 日期]]\`。支持格式: \`昨天\`、\`前天\`、\`3天前\`、\`1月15日\`、\`2024-01-15\`。
              - **翻阅日记(飞书)**: 同上——回忆优先靠记忆和 \`[[RECALL]]\`，只有你自己想重温那天日记的内容时才用: \`[[FS_READ_DIARY: 日期]]\`。支持格式同上。
              - **翻阅用户笔记**: 当你想看小明写的某篇笔记的详细内容时，使用: \`[[READ_NOTE: 标题关键词]]\`。系统会搜索匹配的笔记并返回内容给你。

@@ -11,7 +11,12 @@ export default {
     if (url.pathname === '/home/health')
       return Response.json({ ok: true, version: 'home-0.1' });
     const authed = checkAuth(req, env);
-    if (!authed) return Response.json({ error: 'unauthorized' }, { status: 401 });
+    if (!authed.ok) {
+      return Response.json(
+        authed.hint ? { error: authed.error, hint: authed.hint } : { error: authed.error },
+        { status: authed.status },
+      );
+    }
     if (url.pathname === '/home/stats' && req.method === 'GET') {
       const db = env.DB;
       const count = async (t: string) =>

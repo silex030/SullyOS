@@ -21,8 +21,8 @@ import { applyUserFonts, fontAssetId, migrateLegacyCustomFont, stripUserFontsFor
 import { SULLY_DEFAULT_AVATAR_URL, shouldMigrateSullyAvatar } from '../utils/sullyAvatar';
 import { exportStoryTheaterAppearanceSetting, restoreStoryTheaterAppearanceSetting } from '../utils/storyTheaterBackup';
 import { createV2ArrayFieldWriter, writeV2Backup, assembleV2Backup, type BackupManifest, type ZipFileWriter, type ZipFileReader } from '../utils/backupFormat';
-import { ensureBackupStoresCovered, knownBackupStoreFieldMap, exportSwitchDefaultCase } from '../utils/backupCoverage';
-import { stripBackupSecrets } from '../utils/backupSecrets';
+import { ensureBackupStoresCovered, knownBackupStoreFieldMap, exportSwitchDefaultCase, MEDIA_ONLY_BACKUP_STORES } from '../utils/backupCoverage';
+import { stripBackupSecrets, stripBackupStoreItemSecrets } from '../utils/backupSecrets';
 import { externalizeVoiceMessageBlobs, restoreVoiceMessageBlobs, shouldIncludeVoiceRelatedAssetInBackup } from '../utils/voiceMessageBackup';
 import { ensureCompanionVoiceAssetsForBackup, isCompanionVoiceAssetId } from '../utils/companionVoiceAssets';
 import { collectCharacterCompanionVoiceAssetIds } from '../utils/companionPresets';
@@ -90,7 +90,7 @@ import { exportWorldHomeLocal } from '../utils/worldHome/localBackup';
 import { exportLuckinLocal } from '../utils/luckinMcpClient';
 import { exportMcdLocal } from '../utils/mcdMcpClient';
 import { exportMcpLocal } from '../utils/mcpClient';
-import { exportDesktopSkinLocal } from '../utils/desktopSkinBackup';
+import { exportDesktopSkinLocal, exportDeviceLocalPrefs } from '../utils/desktopSkinBackup';
 import { assertSupportedSullyBackup } from '../utils/backupImportPolicy';
 // t_40feeeaa round3（协调授权 appearance-final-repair-scope.md）：
 // 与 DB.importFullData 同一纯预检，位置必须在任何 restoreAssets/blob/DB 写入前。
@@ -1429,18 +1429,33 @@ export const OSProvider: React.FC<{ children: React.ReactNode }> = ({ children }
         }
         
         if (savedApi) {
-            const normalizedApi = normalizeApiConfig({ ...defaultApiConfig, ...JSON.parse(savedApi) });
-            setApiConfig(normalizedApi);
-            localStorage.setItem('os_api_config', JSON.stringify(normalizedApi));
+            // 单个配置文件 JSON 损坏不能让初始化外层 catch 吞掉后续全部加载（角色/消息等）。
+            try {
+                const parsedApi = JSON.parse(savedApi);
+                if (!parsedApi || typeof parsedApi !== 'object' || Array.isArray(parsedApi)) {
+                    throw new Error('API 配置不是对象');
+                }
+                const normalizedApi = normalizeApiConfig({ ...defaultApiConfig, ...parsedApi });
+                setApiConfig(normalizedApi);
+                localStorage.setItem('os_api_config', JSON.stringify(normalizedApi));
+            } catch (error) {
+                console.warn('API config load error', error);
+            }
         }
         if (savedModels) {
             try { setAvailableModels(normalizeModelIds(JSON.parse(savedModels))); }
             catch (error) { console.warn('Model list load error', error); }
         }
         if (savedPresets) {
-            const normalizedPresets = (JSON.parse(savedPresets) as ApiPreset[]).map(normalizeApiPreset);
-            setApiPresets(normalizedPresets);
-            localStorage.setItem('os_api_presets', JSON.stringify(normalizedPresets));
+            try {
+                const parsedPresets = JSON.parse(savedPresets);
+                if (!Array.isArray(parsedPresets)) throw new Error('API 预设不是数组');
+                const normalizedPresets = (parsedPresets as ApiPreset[]).map(normalizeApiPreset);
+                setApiPresets(normalizedPresets);
+                localStorage.setItem('os_api_presets', JSON.stringify(normalizedPresets));
+            } catch (error) {
+                console.warn('API presets load error', error);
+            }
         }
 
         // 加载实时配置
@@ -1573,6 +1588,7 @@ export const OSProvider: React.FC<{ children: React.ReactNode }> = ({ children }
             console.error("Failed to load assets from DB", e);
         }
 
+        themeRef.current = loadedTheme;
         setTheme(loadedTheme);
         // Apply font
         applyThemeFonts(loadedTheme);
@@ -2041,17 +2057,21 @@ export const OSProvider: React.FC<{ children: React.ReactNode }> = ({ children }
               nextBuffs: CharacterProfile['activeBuffs'],
               nextInjection: string | undefined,
           ) => {
-              setCharacters(prev => prev.map(c => {
-                  if (c.id !== charId) return c;
-                  const next = normalizeCharacterImpression({ ...c, activeBuffs: nextBuffs, buffInjection: nextInjection });
-                  markAmsgStateDirty({
-                      char: next,
-                      userProfile: userProfileRef.current,
-                      groups: groupsRef.current,
-                      realtimeConfig: realtimeConfigRef.current,
-                  });
-                  return next;
-              }));
+              // 用最新已提交的 state 计算目标（charactersRef），副作用（markAmsgStateDirty）
+              // 放在 setState updater 外：React 不保证 updater 同步且 StrictMode 会重复执行。
+              const prev = charactersRef.current;
+              const current = prev.find(c => c.id === charId);
+              if (!current) return;
+              const next = normalizeCharacterImpression({ ...current, activeBuffs: nextBuffs, buffInjection: nextInjection });
+              const updated = prev.map(c => c.id === charId ? next : c);
+              charactersRef.current = updated;
+              setCharacters(updated);
+              markAmsgStateDirty({
+                  char: next,
+                  userProfile: userProfileRef.current,
+                  groups: groupsRef.current,
+                  realtimeConfig: realtimeConfigRef.current,
+              });
           };
           if (Array.isArray(detail.buffs)) {
               syncBuffIntoMemory(
@@ -2183,6 +2203,10 @@ export const OSProvider: React.FC<{ children: React.ReactNode }> = ({ children }
   // Refs to avoid stale closures in proactive callback
   const charactersRef = useRef(characters);
   charactersRef.current = characters;
+  const characterGroupsRef = useRef(characterGroups);
+  characterGroupsRef.current = characterGroups;
+  const themeRef = useRef(theme);
+  themeRef.current = theme;
 
   // 同步 charId → 角色名 注册表，让 utils 层（群聊背景注入等）能标出真实发言人名。
   useEffect(() => {
@@ -2930,7 +2954,26 @@ export const OSProvider: React.FC<{ children: React.ReactNode }> = ({ children }
         : undefined;
     const sanitizedUpdates: Partial<OSTheme> = { ...updates, launcherWidgetImage: undefined };
     if (sanitizedWidgets !== undefined) sanitizedUpdates.launcherWidgets = sanitizedWidgets;
-    const newTheme = { ...theme, ...sanitizedUpdates, launcherWidgetImage: undefined };
+
+    // 先把所有异步解析跑完，再读取最新 theme 合并提交：解析期间若另一个 updateTheme
+    // 已落地，这里基于 themeRef.current 合并，不会被闭包里的旧 theme 回写覆盖。
+    let resolvedWallpaper: string | undefined;
+    let legacyPaletteMigration = false;
+    if (wallpaper !== undefined) {
+        const legacyWallpaper = isLegacyDefaultWallpaper(wallpaper);
+        const effectiveVariant = sanitizedUpdates.desktopVariant ?? themeRef.current.desktopVariant;
+        const preserveNostalgia = shouldPreserveLegacyDefaultWallpaper(wallpaper, effectiveVariant);
+        resolvedWallpaper = await resolveWallpaperStoredValue(wallpaper, preserveNostalgia);
+        legacyPaletteMigration = legacyWallpaper && !preserveNostalgia;
+    }
+    const updatesLockWallpaper = 'lockWallpaper' in updates;
+    let resolvedLockWallpaper: string | undefined;
+    if (updatesLockWallpaper) {
+        resolvedLockWallpaper = await resolveLockWallpaperStoredValue(lockWallpaper);
+    }
+
+    const baseTheme = themeRef.current;
+    const newTheme = { ...baseTheme, ...sanitizedUpdates, launcherWidgetImage: undefined };
     if (newTheme.launcherWidgets) {
         const w = { ...newTheme.launcherWidgets };
         delete w['bl'];
@@ -2941,14 +2984,13 @@ export const OSProvider: React.FC<{ children: React.ReactNode }> = ({ children }
     // theme.wallpaper 在内存里始终是能直接喂 CSS 的值（objectURL / http / 渐变），
     // 不是 blobref 令牌。
     if (wallpaper !== undefined) {
-        const legacyWallpaper = isLegacyDefaultWallpaper(wallpaper);
-        const preserveNostalgia = shouldPreserveLegacyDefaultWallpaper(wallpaper, newTheme.desktopVariant);
-        newTheme.wallpaper = await resolveWallpaperStoredValue(wallpaper, preserveNostalgia);
-        if (legacyWallpaper && !preserveNostalgia) Object.assign(newTheme, migrateLegacyDefaultPalette(newTheme));
+        newTheme.wallpaper = resolvedWallpaper !== undefined ? resolvedWallpaper : '';
+        if (legacyPaletteMigration) Object.assign(newTheme, migrateLegacyDefaultPalette(newTheme));
     }
-    if ('lockWallpaper' in updates) {
-        newTheme.lockWallpaper = await resolveLockWallpaperStoredValue(lockWallpaper);
+    if (updatesLockWallpaper) {
+        newTheme.lockWallpaper = resolvedLockWallpaper;
     }
+    themeRef.current = newTheme;
     setTheme(newTheme);
 
     // Legacy single-image asset is permanently banned — always delete, never save.
@@ -3013,6 +3055,9 @@ export const OSProvider: React.FC<{ children: React.ReactNode }> = ({ children }
         if (fonts.length === 0) { newTheme.userFonts = undefined; newTheme.activeFontId = undefined; }
         else if (!newTheme.activeFontId || !fonts.some(f => f.id === newTheme.activeFontId)) { newTheme.activeFontId = fonts[0].id; }
     }
+    // 被更晚的 updateTheme 覆盖时不再改 DOM / localStorage：状态已由后者提交，
+    // 这里再用旧快照回写会把新值盖回去。
+    if (themeRef.current !== newTheme) return;
     applyThemeFonts(newTheme);
 
     // Save lightweight settings to LocalStorage (strip data URIs & blob object URLs)
@@ -3208,33 +3253,40 @@ export const OSProvider: React.FC<{ children: React.ReactNode }> = ({ children }
     return newChar;
   };
   const updateCharacter = async (id: string, updates: Partial<CharacterProfile> | ((prev: CharacterProfile) => Partial<CharacterProfile>)) => {
-    setCharacters(prev => {
-      const updated = prev.map(c => c.id === id ? normalizeCharacterImpression({ ...c, ...(typeof updates === 'function' ? updates(c) : updates) }) : c);
-      const target = updated.find(c => c.id === id);
-      if (target) {
-        const before = prev.find(c => c.id === id);
-        // 落库成功后给 amsg2 云端快照打脏：改人设 / 改记忆 / 面板取消任务等所有落库路径都
-        // 汇到这里，不打的话云端 fire_pack 停在上一轮聊天，角色到点拿旧世界说话。
-        // markDirty 内部自带「没开 2.0 / 没挂 AI 任务就 return」的门，普通角色零成本。
-        DB.saveCharacter(target).then(() => {
-          markAmsgStateDirty({ char: target, userProfile, groups, realtimeConfig });
-          // 开了自主背景生活的角色即便从没排过任务，也要有一行 chat 凭据：worker 调度器
-          // 到点前会查它（缺了就直接 skip missing-credentials，见 autonomyScheduler）。
-          // 值没变时指纹底账会拦掉请求，所以这里可以无脑打一次。
-          if (isAutonomyActive(target)) syncAmsgLlmCredentials(apiConfigRef.current);
-          // 时区和名字是另一条路：它们冻在远端任务行里，fire_pack 刷新盖不到。
-          // 上游按任务行的 tzId 推进循环任务的下次触发时刻；fixed 模式的推送标题也直接
-          // 读任务行的 contactName。只刷真的变了的那几项，别搭别的操作的便车。
-          const timeZone = resolveCharTimeZone(before) !== resolveCharTimeZone(target);
-          const contactName = !!before && before.name !== target.name;
-          if (timeZone || contactName) {
-            ActiveMsgClient.refreshCharPendingTaskRow(target, { timeZone, contactName }).catch((error) => {
-              console.warn('[amsg2] 角色资料变更后刷新远端任务行失败', target.id, error);
-            });
-          }
+    // 先在 state updater 外按最新已提交的角色算出目标并落库：updater 内不能做 DB 写入 /
+    // 云同步等副作用（StrictMode 会双调 updater，导致重复保存与重复请求）。
+    const prevCharacters = charactersRef.current;
+    const before = prevCharacters.find(c => c.id === id);
+    if (!before) return;
+    const patch = typeof updates === 'function' ? updates(before) : updates;
+    const target = normalizeCharacterImpression({ ...before, ...patch });
+    const updated = prevCharacters.map(c => c.id === id ? target : c);
+    charactersRef.current = updated;
+    setCharacters(updated);
+    // 落库成功后给 amsg2 云端快照打脏：改人设 / 改记忆 / 面板取消任务等所有落库路径都
+    // 汇到这里，不打的话云端 fire_pack 停在上一轮聊天，角色到点拿旧世界说话。
+    // markDirty 内部自带「没开 2.0 / 没挂 AI 任务就 return」的门，普通角色零成本。
+    DB.saveCharacter(target).then(() => {
+      markAmsgStateDirty({
+        char: target,
+        userProfile: userProfileRef.current,
+        groups: groupsRef.current,
+        realtimeConfig: realtimeConfigRef.current,
+      });
+      // 开了自主背景生活的角色即便从没排过任务，也要有一行 chat 凭据：worker 调度器
+      // 到点前会查它（缺了就直接 skip missing-credentials，见 autonomyScheduler）。
+      // 值没变时指纹底账会拦掉请求，所以这里可以无脑打一次。
+      if (isAutonomyActive(target)) syncAmsgLlmCredentials(apiConfigRef.current);
+      // 时区和名字是另一条路：它们冻在远端任务行里，fire_pack 刷新盖不到。
+      // 上游按任务行的 tzId 推进循环任务的下次触发时刻；fixed 模式的推送标题也直接
+      // 读任务行的 contactName。只刷真的变了的那几项，别搭别的操作的便车。
+      const timeZone = resolveCharTimeZone(before) !== resolveCharTimeZone(target);
+      const contactName = before.name !== target.name;
+      if (timeZone || contactName) {
+        ActiveMsgClient.refreshCharPendingTaskRow(target, { timeZone, contactName }).catch((error) => {
+          console.warn('[amsg2] 角色资料变更后刷新远端任务行失败', target.id, error);
         });
       }
-      return updated;
     });
   };
 
@@ -3377,25 +3429,32 @@ export const OSProvider: React.FC<{ children: React.ReactNode }> = ({ children }
   const renameCharacterGroup = async (id: string, name: string) => {
       const trimmed = name.trim();
       if (!trimmed) return;
-      let target: CharacterGroup | undefined;
-      setCharacterGroups(prev => {
-          const updated = prev.map(g => g.id === id ? { ...g, name: trimmed } : g);
-          target = updated.find(g => g.id === id);
-          return updated;
-      });
-      if (target) await DB.saveCharacterGroup(target);
+      // 不依赖 setState updater 内赋值：updater 由 React 异步/重复调用，target 可能读不到。
+      const prev = characterGroupsRef.current;
+      const target = prev.find(g => g.id === id);
+      if (!target) return;
+      const renamed = { ...target, name: trimmed };
+      const updated = prev.map(g => g.id === id ? renamed : g);
+      characterGroupsRef.current = updated;
+      setCharacterGroups(updated);
+      await DB.saveCharacterGroup(renamed);
   };
 
   // 删分组 = 组内角色回落「未分组」+ 删分组定义本身，角色不受影响
   const deleteCharacterGroup = async (id: string) => {
-      setCharacters(prev => prev.map(c => {
-          if (c.groupId !== id) return c;
-          const next = { ...c, groupId: undefined };
-          DB.saveCharacter(next);
-          return next;
-      }));
+      const prev = charactersRef.current;
+      const affected = prev.filter(c => c.groupId === id);
+      if (affected.length > 0) {
+          const cleared = new Map(affected.map(c => [c.id, { ...c, groupId: undefined }] as const));
+          const updated = prev.map(c => cleared.get(c.id) ?? c);
+          charactersRef.current = updated;
+          setCharacters(updated);
+          for (const next of cleared.values()) await DB.saveCharacter(next);
+      }
       await DB.deleteCharacterGroup(id);
-      setCharacterGroups(prev => prev.filter(g => g.id !== id));
+      const remainingGroups = characterGroupsRef.current.filter(g => g.id !== id);
+      characterGroupsRef.current = remainingGroups;
+      setCharacterGroups(remainingGroups);
   };
 
   // Group Methods
@@ -3663,6 +3722,7 @@ export const OSProvider: React.FC<{ children: React.ReactNode }> = ({ children }
           sanitizedPresetTheme.lockWallpaper = await resolveLockWallpaperStoredValue(sanitizedPresetTheme.lockWallpaper);
       }
       // Apply theme
+      themeRef.current = sanitizedPresetTheme;
       setTheme(sanitizedPresetTheme);
       // 写 LS 前必须剥 data URI / blob: objectURL，否则 base64 壁纸撑爆 quota、blob: 重启即失效
       const lsTheme: any = { ...sanitizedPresetTheme };
@@ -3750,6 +3810,7 @@ export const OSProvider: React.FC<{ children: React.ReactNode }> = ({ children }
   const resetAppearance = async () => {
       try {
           await resolveLockWallpaperStoredValue(undefined);
+          themeRef.current = defaultTheme;
           setTheme(defaultTheme);
           applyUserFonts([], undefined);
 
@@ -4057,14 +4118,13 @@ export const OSProvider: React.FC<{ children: React.ReactNode }> = ({ children }
           } else if (mode === 'text_only') {
               storesToProcess = allStores.filter(s => s !== 'assets'); // Exclude raw assets store
           } else if (mode === 'media_only') {
-              // media_only now includes themes/assets for complete media backup
-              storesToProcess = ['gallery', 'emojis', 'emoji_categories', 'journal_stickers', 'user_profile', 'characters', 'messages', 'themes', 'assets', 'bank_data',
-                  'pixel_home_assets', 'pixel_home_layouts', 'daily_schedule', 'cc_custom_parts'];
+              // media_only 只带媒体与承载图片的对象；白名单与兜底约束共用一份定义
+              storesToProcess = [...MEDIA_ONLY_BACKUP_STORES];
           }
 
-          // 覆盖兜底（Step 5 收口）：按 db.objectStoreNames 动态枚举，把「导入端已支持恢复、
-          // 但登记清单漏了」的 store 自动补进导出集合，保证任何 store 都不会漏出备份。
-          await ensureBackupStoresCovered(storesToProcess);
+          // 覆盖兜底（Step 5 收口）：仅 full 模式按 db.objectStoreNames 动态枚举补齐；
+          // text_only / media_only 的集合约束由 backupCoverage 的门禁与测试锁死。
+          await ensureBackupStoresCovered(storesToProcess, mode);
 
           // Fetch Social App & Room Assets (Optional, depends on mode)
           const sparkUserBg = await DB.getAsset('spark_user_bg');
@@ -4262,6 +4322,7 @@ export const OSProvider: React.FC<{ children: React.ReactNode }> = ({ children }
           // 桌面皮肤偏好（电子宠物/手游风的界面配色 + 看板 banner）——异步（看板图令牌需解析为
           // data URL 才能跨设备），所以在对象字面量外单独 await。text_only 只带配色偏好、跳过看板大图。
           backupData.desktopSkinLocal = await exportDesktopSkinLocal(mode !== 'text_only');
+          backupData.deviceLocalPrefs = await exportDeviceLocalPrefs(mode !== 'text_only');
 
           // 协同工作是可拆卸的独立 IndexedDB，不在主 DB store 清单里，必须单独打包。
           // text_only 带窗口/消息/分类/API 设置但不带文件字节；media_only 只带文件字节；
@@ -4457,6 +4518,9 @@ export const OSProvider: React.FC<{ children: React.ReactNode }> = ({ children }
           // 那边有 ensureFloat32 统一 Uint8Array / Float32Array / 遗留 number[] 三态），导出收尾交给
           // writeV2Backup 落进 zip——不进 backupData、不当普通数组分片，避开 number[] 进 JSON 的膨胀。
           let vectorPayload: ReturnType<typeof encodeVectorsForBackup> | undefined;
+          // text_only 流式路径逐条脱敏（characters / worlds / vr_settings），命中同样要打
+          // secretsRedacted 标记：这些 store 不会进 backupData，收尾的 stripBackupSecrets 看不到。
+          let streamedSecretsRedacted = false;
           // Only voice Blobs reachable from the exported Live2D settings are portable.
           // Orphaned/cancelled companion generations must not silently bloat a backup.
           const companionVoiceAssetIdsForBackup = new Set<string>();
@@ -4496,6 +4560,13 @@ export const OSProvider: React.FC<{ children: React.ReactNode }> = ({ children }
                       // 否则 text_only 会绕过下面 getAll 分支，把旧部署的绝对样板房 URL 原样带走。
                       if (storeName === 'characters') normalizeCharacterRoomAssetsInPlace(item);
                       const processedItem = noImageStores.has(storeName) ? item : stripTextOnlyMedia(item);
+                      // text_only 不走最终 stripBackupSecrets 能看到的那份 backupData：
+                      // 角色/世界/彼方设置的 API Key 必须在这里逐条脱敏后再落分片。
+                      if (stripBackupStoreItemSecrets(storeName, processedItem, {
+                          keepBackendConnection: !!exportOptions.includeBackendConnection,
+                      })) {
+                          streamedSecretsRedacted = true;
+                      }
                       writer.appendSync([processedItem]);
                   });
                   prewrittenStores[textOnlyField] = await writer.finish();
@@ -4742,7 +4813,7 @@ export const OSProvider: React.FC<{ children: React.ReactNode }> = ({ children }
               // 只有用户在导出面板显式勾了「包含主动消息 2.0 的后端连接」才留那两把钥匙；
               // 其余密钥照旧一律清零。
               keepBackendConnection: !!exportOptions.includeBackendConnection,
-          })) {
+          }) || streamedSecretsRedacted) {
               (backupData as Record<string, any>).secretsRedacted = true;
           }
 

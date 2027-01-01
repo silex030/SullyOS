@@ -357,6 +357,39 @@ export interface StreamHooks {
      * 只在**还没收到 usage** 时才等 —— 正文增量早已通过 onDelta 交付，不等它。
      */
     usageGraceMs?: number;
+    /**
+     * 流式读取的空闲超时（毫秒）：超过这么久没有收到任何新数据（含心跳/注释行）就取消
+     * 连接并抛可识别的 TimeoutError。默认 `STREAM_IDLE_TIMEOUT_MS`；0 = 关闭。
+     * 只要连接还在持续吐数据就不会触发——正常长生成不会被误杀。
+     */
+    idleTimeoutMs?: number;
+}
+
+/**
+ * 流式读取的默认空闲超时。正常长生成每隔几秒就有新 chunk，不会触发；
+ * 它只兜住「连接没断、也没有终止事件、但再也没数据」的挂死场景。
+ */
+export const STREAM_IDLE_TIMEOUT_MS = 120_000;
+
+/** 把 AbortSignal.reason 归一成 Error（保留 timeout 的自定义 name/message）。 */
+function abortReasonError(signal?: AbortSignal): Error {
+    const reason: any = signal?.reason;
+    if (reason instanceof Error) return reason;
+    if (reason && typeof reason === 'object' && typeof reason.message === 'string') {
+        const err = new Error(reason.message);
+        if (typeof reason.name === 'string') err.name = reason.name;
+        return err;
+    }
+    const err = new Error('aborted');
+    err.name = 'AbortError';
+    return err;
+}
+
+/** 流式空闲超时的可识别错误。 */
+function streamIdleTimeoutError(idleTimeoutMs: number): Error {
+    const err = new Error(`stream timeout: ${Math.round(idleTimeoutMs / 1000)}s 内没有收到新数据`);
+    err.name = 'TimeoutError';
+    return err;
 }
 
 /**
@@ -376,6 +409,7 @@ async function readBodyWithStreaming(
     hooks: StreamHooks,
     timing?: { firstDeltaMs?: number },
     startedAt?: number,
+    signal?: AbortSignal,
 ): Promise<any> {
     if (!response.body?.getReader) return safeResponseJson(response);
     const reader = response.body.getReader();
@@ -388,8 +422,56 @@ async function readBodyWithStreaming(
     let sawTerminalEvent = false;
     // 终止事件之后的尾捕预算：只在**还没拿到 usage** 时才开窗，有界，不无限等。
     const usageGraceMs = Math.max(0, hooks.usageGraceMs ?? TERMINAL_USAGE_GRACE_MS);
+    const idleTimeoutMs = Math.max(0, hooks.idleTimeoutMs ?? STREAM_IDLE_TIMEOUT_MS);
     let tailDeadline = 0;
     const contentType = response.headers.get('content-type');
+    const cancelReader = async () => {
+        try { await reader.cancel(); } catch { /* 连接已经不需要了 */ }
+    };
+
+    /**
+     * 带截止时间的读一步：同时监听尾捕到期、空闲超时与外部取消信号。
+     * 只要还在持续收到 chunk，空闲计时器每一轮重新起算，不会误杀正常长生成。
+     */
+    const readWithDeadlines = async (): Promise<
+        | { kind: 'chunk'; result: ReadableStreamReadResult<Uint8Array> }
+        | { kind: 'tail' }
+        | { kind: 'idle' }
+        | { kind: 'aborted' }
+    > => {
+        if (signal?.aborted) return { kind: 'aborted' };
+        const now = Date.now();
+        if (tailDeadline && tailDeadline - now <= 0) return { kind: 'tail' };
+        const timers: ReturnType<typeof setTimeout>[] = [];
+        const cleanups: Array<() => void> = [];
+        const racers: Array<Promise<{ kind: 'chunk'; result: ReadableStreamReadResult<Uint8Array> } | { kind: 'tail' | 'idle' | 'aborted' }>> = [
+            reader.read().then(result => ({ kind: 'chunk' as const, result })),
+        ];
+        const arm = (ms: number, kind: 'tail' | 'idle') => {
+            let timer: ReturnType<typeof setTimeout> | null = null;
+            const promise = new Promise<{ kind: 'tail' | 'idle' }>(resolve => {
+                timer = setTimeout(() => resolve({ kind }), Math.max(0, ms));
+            });
+            timers.push(timer!);
+            racers.push(promise);
+        };
+        if (tailDeadline) arm(tailDeadline - now, 'tail');
+        if (idleTimeoutMs > 0) arm(idleTimeoutMs, 'idle');
+        if (signal) {
+            racers.push(new Promise<{ kind: 'aborted' }>(resolve => {
+                if (signal.aborted) { resolve({ kind: 'aborted' }); return; }
+                const listener = () => resolve({ kind: 'aborted' });
+                signal.addEventListener('abort', listener, { once: true });
+                cleanups.push(() => signal.removeEventListener('abort', listener));
+            }));
+        }
+        try {
+            return await Promise.race(racers);
+        } finally {
+            for (const timer of timers) clearTimeout(timer);
+            for (const cleanup of cleanups) cleanup();
+        }
+    };
 
     const emit = (delta: SseFeedDelta) => {
         if (delta.done) sawTerminalEvent = true;
@@ -415,27 +497,20 @@ async function readBodyWithStreaming(
     };
 
     while (true) {
-        let step: any;
-        if (tailDeadline) {
-            const remaining = tailDeadline - Date.now();
-            if (remaining <= 0) {
-                try { await reader.cancel(); } catch { /* 尾捕到期，连接必须收掉 */ }
-                break;
-            }
-            let tailTimer: ReturnType<typeof setTimeout> | null = null;
-            step = await Promise.race([
-                reader.read(),
-                new Promise(resolve => { tailTimer = setTimeout(() => resolve({ __tailTimeout: true }), remaining); }),
-            ]);
-            if (tailTimer) clearTimeout(tailTimer);
-            if (step && step.__tailTimeout) {
-                try { await reader.cancel(); } catch { /* 尾捕到期，连接必须收掉 */ }
-                break;
-            }
-        } else {
-            step = await reader.read();
+        const step = await readWithDeadlines();
+        if (step.kind === 'tail') {
+            await cancelReader();
+            break;
         }
-        const { done, value } = step;
+        if (step.kind === 'idle') {
+            await cancelReader();
+            throw streamIdleTimeoutError(idleTimeoutMs);
+        }
+        if (step.kind === 'aborted') {
+            await cancelReader();
+            throw abortReasonError(signal);
+        }
+        const { done, value } = step.result;
         if (done) break;
         const textChunk = decoder.decode(value, { stream: true });
         raw += textChunk;
@@ -449,7 +524,8 @@ async function readBodyWithStreaming(
                 // 明确是整包 JSON/HTML，或首行已经完整且不是 SSE。
                 mode = 'raw';
             } else {
-                // 首块可能只含 "d"/"da" 等 SSE 字段名前缀，等下一块再判断。
+                // 首块可能只含 "d"/"da" 等 SSE 字段名前缀，等下一块再判断，同时别让空闲
+                // 计时从上一块重新起算太久（每轮循环都会重新 arm）。
                 continue;
             }
         } else if (mode === 'sse') {
@@ -463,7 +539,7 @@ async function readBodyWithStreaming(
             // 但 usage 可能排在终止事件之后一个网络块（choices: []）——正文已经交付，
             // 这里只给一个有界尾捕窗；拿到了或到期都必须走人。
             if (asm.hasUsage || usageGraceMs <= 0) {
-                try { await reader.cancel(); } catch { /* completion is already assembled */ }
+                await cancelReader();
                 break;
             }
             if (!tailDeadline) tailDeadline = Date.now() + usageGraceMs;
@@ -573,7 +649,50 @@ export async function readBodyTextUntilTerminal(
 }
 
 /**
- * Fetch with automatic retry for transient errors on non-billable endpoints.
+ * 读响应体：有流式钩子走 SSE 增量读取，否则走整包解析；两者都挂上信号/超时。
+ * 超时 abort 后即使底层实现（或测试桩）不把 signal 传导到 body 读取，也能立刻拒绝，
+ * 不再无限 await。
+ */
+async function readResponseBody(
+    response: Response,
+    hooks: StreamHooks | undefined,
+    timing?: { firstDeltaMs?: number },
+    startedAt?: number,
+    signal?: AbortSignal,
+): Promise<any> {
+    if (hooks) return readBodyWithStreaming(response, hooks, timing, startedAt, signal);
+    const reading = safeResponseJson(response);
+    if (!signal) return reading;
+    const cancelBody = () => {
+        try {
+            const pending = response.body?.cancel?.();
+            if (pending && typeof pending.catch === 'function') pending.catch(() => { /* 已被读取锁住/已关闭 */ });
+        } catch { /* 已关闭 */ }
+    };
+    if (signal.aborted) {
+        cancelBody();
+        throw abortReasonError(signal);
+    }
+    return new Promise<any>((resolve, reject) => {
+        const onAbort = () => {
+            cancelBody();
+            reject(abortReasonError(signal));
+        };
+        signal.addEventListener('abort', onAbort, { once: true });
+        reading.then(
+            (value) => {
+                signal.removeEventListener('abort', onAbort);
+                resolve(value);
+            },
+            (err) => {
+                signal.removeEventListener('abort', onAbort);
+                reject(err);
+            },
+        );
+    });
+}
+
+/**
  * Chat completions never retry automatically: a timeout/network error does not
  * prove the upstream generation stopped, so retrying can charge the user twice.
  * Other endpoints retry on: 429, 500, 502, 503, 504 and network failures.
@@ -622,9 +741,22 @@ export async function safeFetchJson(
         // 调用方自己的 options.signal 仍然有效，两者任一触发就 abort
         let attemptOptions = { ...sendOptions, __sullyApiCallId: requestId } as RequestInit;
         let timeoutHandle: any = null;
+        let timedOut = false;
+        let timeoutError: Error | null = null;
+        const clearAttemptTimeout = () => {
+            if (timeoutHandle) {
+                clearTimeout(timeoutHandle);
+                timeoutHandle = null;
+            }
+        };
         if (timeoutMs > 0) {
             const ac = new AbortController();
-            timeoutHandle = setTimeout(() => ac.abort(new Error(`timeout ${timeoutMs}ms`)), timeoutMs);
+            timeoutHandle = setTimeout(() => {
+                timedOut = true;
+                timeoutError = new Error(`timeout ${timeoutMs}ms`);
+                timeoutError.name = 'TimeoutError';
+                ac.abort(timeoutError);
+            }, timeoutMs);
             if (options.signal) {
                 // 串联外部 signal：外部 abort 也触发内部
                 if (options.signal.aborted) {
@@ -638,28 +770,30 @@ export async function safeFetchJson(
         const attemptStartedAt = Date.now();
         try {
             const response = await fetch(url, attemptOptions);
-            if (timeoutHandle) clearTimeout(timeoutHandle);
+            // 注意：timeout 定时器必须活到响应体读完（见下方 readResponseBody）——
+            // 拿到响应头就清掉会让「头部秒回、正文挂死」的连接永远 await。
             lastStatus = response.status;
             const headersMs = Date.now() - attemptStartedAt;
 
             if (!response.ok) {
                 // For retryable status codes, retry before giving up
                 if (retryableStatuses.has(response.status) && attempt < automaticRetryLimit) {
+                    clearAttemptTimeout();
                     const delay = Math.pow(2, attempt) * 1000; // 1s, 2s
                     log.warn('HTTP retry', { status: response.status, attempt: attempt + 1, maxRetries: automaticRetryLimit, delay });
                     await new Promise(r => setTimeout(r, delay));
                     continue;
                 }
                 // Non-retryable or last attempt: parse body for error details
-                const data = await safeResponseJson(response);
+                const data = await readResponseBody(response, undefined, undefined, undefined, attemptOptions.signal ?? undefined);
+                clearAttemptTimeout();
                 // 结构化错误：读 message/type/code/param/detail，绝不把对象拍成 [object Object]
                 throw new Error(formatApiError(response.status, data));
             }
 
             const timing: { firstDeltaMs?: number } = {};
-            const data = streamHooks
-                ? await readBodyWithStreaming(response, streamHooks, timing, attemptStartedAt)
-                : await safeResponseJson(response);
+            const data = await readResponseBody(response, streamHooks, timing, attemptStartedAt, attemptOptions.signal ?? undefined);
+            clearAttemptTimeout();
             if (isChatCompletionUrl(urlStr)) {
                 // TTFT 拆分埋点：headers = 首包响应头到达（≈排队+prefill 起点），
                 // firstDelta = 第一段正文增量（≈真正的 TTFT，仅流式路径有），
@@ -694,22 +828,24 @@ export async function safeFetchJson(
             }
             return data;
         } catch (e: any) {
-            if (timeoutHandle) clearTimeout(timeoutHandle);
-            lastError = e;
+            clearAttemptTimeout();
+            // 超时触发后无论底层抛的是 AbortError 还是别的封装，都统一暴露可识别的 timeout 错误。
+            const error: any = timedOut && timeoutError ? timeoutError : e;
+            lastError = error;
 
             // AbortError（含 timeout）：是否重试看上层策略，先按可重试处理（网络层面）
-            const isAbort = e?.name === 'AbortError' || /aborted|timeout/i.test(e?.message || '');
+            const isAbort = error?.name === 'AbortError' || /aborted|timeout/i.test(error?.message || '');
 
             // Network errors (fetch itself failed) are retryable
-            if ((e?.name === 'TypeError' || isAbort) && attempt < automaticRetryLimit) {
+            if ((error?.name === 'TypeError' || isAbort) && attempt < automaticRetryLimit) {
                 const delay = Math.pow(2, attempt) * 1000;
-                log.warn(isAbort ? 'Timeout/Abort retry' : 'Network error retry', { attempt: attempt + 1, maxRetries: automaticRetryLimit, delay, message: e?.message });
+                log.warn(isAbort ? 'Timeout/Abort retry' : 'Network error retry', { attempt: attempt + 1, maxRetries: automaticRetryLimit, delay, message: error?.message });
                 await new Promise(r => setTimeout(r, delay));
                 continue;
             }
 
             // For HTML/parse errors on non-ok responses during retry, continue
-            if (attempt < automaticRetryLimit && e?.message?.includes('API返回了HTML')) {
+            if (attempt < automaticRetryLimit && error?.message?.includes('API返回了HTML')) {
                 const delay = Math.pow(2, attempt) * 1000;
                 log.warn('HTML response retry', { attempt: attempt + 1, maxRetries, delay });
                 await new Promise(r => setTimeout(r, delay));
@@ -722,11 +858,11 @@ export async function safeFetchJson(
                     method: options.method,
                     status: lastStatus,
                     requestBody: options.body,
-                    error: e,
+                    error,
                     durationMs: Date.now() - attemptStartedAt,
                 });
             }
-            throw e;
+            throw error;
         }
     }
 

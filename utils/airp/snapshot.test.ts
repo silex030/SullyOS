@@ -11,6 +11,7 @@ import type { CharacterProfile } from '../../types';
 import { POMODORO_SESSION_LS_KEY } from '../pomodoroSession';
 
 const NOW = 1_700_000_000_000;
+const DEVICE_TZ = Intl.DateTimeFormat().resolvedOptions().timeZone || 'UTC';
 
 function makeChar(overrides: Record<string, unknown> = {}): CharacterProfile {
   return { id: 'char-1', name: '测试角色', ...overrides } as unknown as CharacterProfile;
@@ -242,15 +243,15 @@ describe('buildAirpRuntimeSnapshot', () => {
     expect(snap.facts.map((f) => f.predicate)).toEqual(['room_plate_digest']);
   });
 
-  it('falls back to Asia/Shanghai when no custom timezone is resolved', async () => {
+  it('falls back to the device timezone when no custom timezone is resolved', async () => {
     const absent = await buildAirpRuntimeSnapshot(makeChar(), stubOpts());
-    expect(absent.scene.tzId).toBe('Asia/Shanghai');
+    expect(absent.scene.tzId).toBe(DEVICE_TZ);
 
     const blank = await buildAirpRuntimeSnapshot(
       makeChar({ customTimezoneEnabled: true, customTimezone: '   ' }),
       stubOpts(),
     );
-    expect(blank.scene.tzId).toBe('Asia/Shanghai');
+    expect(blank.scene.tzId).toBe(DEVICE_TZ);
 
     const custom = await buildAirpRuntimeSnapshot(
       makeChar({ customTimezoneEnabled: true, customTimezone: 'America/New_York' }),
@@ -393,7 +394,7 @@ describe('buildAirpRuntimeSnapshot', () => {
     expect(snap.v).toBe(1);
     expect(snap.charId).toBe('char-1');
     expect(snap.facts).toEqual([]);
-    expect(snap.scene.tzId).toBe('Asia/Shanghai');
+    expect(snap.scene.tzId).toBe(DEVICE_TZ);
     expect(snap.knowledge).toEqual([]);
     expect(snap.capabilities).toEqual([...DEFAULT_CAPS]);
     expect(Number.isFinite(snap.builtAt)).toBe(true);

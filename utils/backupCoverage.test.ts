@@ -4,6 +4,8 @@ import {
     knownBackupStoreFieldMap,
     excludedBackupStores,
     exportSwitchDefaultCase,
+    ensureBackupStoresCovered,
+    MEDIA_ONLY_BACKUP_STORES,
     SINGLETON_BACKUP_STORES,
 } from './backupCoverage';
 
@@ -80,5 +82,44 @@ describe('exportSwitchDefaultCase（主 switch 漂移防护）', () => {
         const hit = exportSwitchDefaultCase(backupData, 'memory_vectors', [{ memoryId: 'm1' }]);
         expect(hit).toBe(true);
         expect(backupData.memoryVectors).toEqual([{ memoryId: 'm1' }]);
+    });
+});
+
+describe('ensureBackupStoresCovered 模式门禁（防止跨模式数据泄漏）', () => {
+    it('text_only：兜底不执行，assets 永不被补回', async () => {
+        const stores = ['characters', 'messages', 'daily_schedule'];
+        const missing = await ensureBackupStoresCovered(stores, 'text_only');
+        expect(missing).toEqual([]);
+        expect(stores).toEqual(['characters', 'messages', 'daily_schedule']);
+        expect(stores).not.toContain('assets');
+    });
+
+    it('media_only：兜底不执行，集合严格等于媒体白名单（不含日记/任务等非媒体 store）', async () => {
+        const stores = [...MEDIA_ONLY_BACKUP_STORES];
+        const missing = await ensureBackupStoresCovered(stores, 'media_only');
+        expect(missing).toEqual([]);
+        expect(stores).toEqual([...MEDIA_ONLY_BACKUP_STORES]);
+        expect(stores).toContain('assets');
+        expect(stores).toContain('daily_schedule');
+        expect(stores).not.toContain('diaries');
+        expect(stores).not.toContain('tasks');
+        expect(stores).not.toContain('worlds');
+        expect(stores).not.toContain('airp_events');
+        expect([...stores].sort()).toEqual([
+            'assets', 'bank_data', 'cc_custom_parts', 'characters', 'daily_schedule', 'emoji_categories',
+            'emojis', 'gallery', 'journal_stickers', 'messages', 'pixel_home_assets', 'pixel_home_layouts',
+            'themes', 'user_profile',
+        ]);
+    });
+
+    it('full：按 db.objectStoreNames 把 KNOWN 里漏登记的 store 补进集合', async () => {
+        const stores = ['characters'];
+        const missing = await ensureBackupStoresCovered(stores, 'full');
+        expect(missing).toContain('diaries');
+        expect(missing).toContain('xhs_owned_posts');
+        expect(stores).toContain('diaries');
+        expect(stores).toContain('xhs_owned_posts');
+        expect(stores).not.toContain('blob_assets');
+        expect(stores).not.toContain('api_call_log');
     });
 });

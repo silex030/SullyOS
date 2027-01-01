@@ -144,7 +144,10 @@ describe('handleSelfUpdate 上传时带的 metadata', () => {
   const FAKE_BUNDLE = `// src_default as default\n${'x'.repeat(200 * 1024)}`;
 
   /** 把这次自更新打到 Cloudflare 的每一发都记下来。 */
-  const runSelfUpdate = async (observability?: unknown) => {
+  const runSelfUpdate = async (
+    observability?: unknown,
+    envOverrides: Record<string, string> = {},
+  ) => {
     const calls: Array<{ method: string; path: string; body: unknown }> = [];
     const realFetch = globalThis.fetch;
     globalThis.fetch = (async (input: any, init: any = {}) => {
@@ -183,6 +186,8 @@ describe('handleSelfUpdate 上传时带的 metadata', () => {
           CF_SCRIPT_NAME: 'sullyos-amsg',
           CF_ACCOUNT_ID: 'acc-1',
           AMSG_MASTER_KEY: 'mk',
+          AMSG_SELF_UPDATE_ENABLED: 'true',
+          ...envOverrides,
         } as any,
       );
       return { result, calls };
@@ -212,5 +217,41 @@ describe('handleSelfUpdate 上传时带的 metadata', () => {
     const { calls } = await runSelfUpdate({ enabled: false });
 
     expect(uploadMetadata(calls)?.observability).toEqual({ enabled: false });
+  });
+
+  it('默认关闭：没有 AMSG_SELF_UPDATE_ENABLED=true 时拒绝，且不触网', async () => {
+    const realFetch = globalThis.fetch;
+    const fake = (async () => {
+      throw new Error('should not fetch');
+    }) as typeof fetch;
+    globalThis.fetch = fake;
+    try {
+      const result = await handleSelfUpdate(
+        new Request('https://amsg.test.workers.dev/self-update', {
+          method: 'POST',
+          headers: { 'X-Client-Token': 'shared' },
+        }),
+        { AMSG_SERVER_TOKEN: 'shared', CF_API_TOKEN: 'cf-token' } as any,
+      );
+      expect(result.ok).toBe(false);
+      expect(result.code).toBe('SELF_UPDATE_DISABLED');
+    } finally {
+      globalThis.fetch = realFetch;
+    }
+  });
+
+  it('配置了 AMSG_SELF_UPDATE_SHA256 且匹配 → 正常上传', async () => {
+    const digest = await crypto.subtle.digest('SHA-256', new TextEncoder().encode(FAKE_BUNDLE));
+    const hex = Array.from(new Uint8Array(digest)).map((b) => b.toString(16).padStart(2, '0')).join('');
+    const { result, calls } = await runSelfUpdate(undefined, { AMSG_SELF_UPDATE_SHA256: hex });
+    expect(result.ok).toBe(true);
+    expect(uploadMetadata(calls)).toBeTruthy();
+  });
+
+  it('配置了 AMSG_SELF_UPDATE_SHA256 但不匹配 → 拒绝覆盖，线上不动', async () => {
+    const { result, calls } = await runSelfUpdate(undefined, { AMSG_SELF_UPDATE_SHA256: 'a'.repeat(64) });
+    expect(result.ok).toBe(false);
+    expect(result.code).toBe('BUNDLE_INVALID');
+    expect(calls.some((c) => c.method === 'PUT')).toBe(false);
   });
 });

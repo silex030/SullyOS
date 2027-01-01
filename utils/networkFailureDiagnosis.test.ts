@@ -19,6 +19,7 @@ import {
     probeOriginReachability,
     readResourceTimingHint,
     readStallHint,
+    redactUrlForLog,
     resetReachabilityProbeCooldown,
     shouldProbeReachability,
     summarizeFetchRequestBody,
@@ -504,3 +505,29 @@ describe('parseTargetUrl / 自查清单', () => {
         expect(toSameOriginProxyUrl('https://backend.example.com/agent/health', 'not a url', PAGE)).toBeNull();
     });
   });
+
+describe('redactUrlForLog', () => {
+    it('去掉 userinfo / query / hash，只留 origin + pathname', () => {
+        expect(redactUrlForLog('https://user:pw@restapi.amap.com/v3/geocode/geo?key=SECRET&x=1#h'))
+            .toBe('https://restapi.amap.com/v3/geocode/geo');
+        expect(redactUrlForLog('https://api.example.com/v1/chat/completions?api_key=sk-123'))
+            .toBe('https://api.example.com/v1/chat/completions');
+    });
+
+    it('非法 URL 不原样回显', () => {
+        expect(redactUrlForLog('not a url ?key=SECRET')).toBe('<invalid-url>');
+    });
+
+    it('buildFetchFailureDetail 不再把 query 里的 key 打进调试日志', () => {
+        const detail = buildFetchFailureDetail({
+            url: 'https://restapi.amap.com/v3/geocode/geo?key=SECRET_AMAP_KEY&address=beijing',
+            error: new TypeError('Failed to fetch'),
+            online: true,
+            pageProtocol: 'https:',
+            pageOrigin: 'https://sully.test',
+        }, { startedAt: 0, perf: { getEntriesByName: () => [] } });
+        expect(detail).toContain('https://restapi.amap.com/v3/geocode/geo');
+        expect(detail).not.toContain('SECRET_AMAP_KEY');
+        expect(detail).not.toContain('address=beijing');
+    });
+});

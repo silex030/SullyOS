@@ -19,7 +19,8 @@ interface Env {
   VAPID_PUBLIC_KEY: string;     // set via `wrangler secret put`
   VAPID_PRIVATE_KEY: string;    // set via `wrangler secret put`
   VAPID_SUBJECT: string;
-  CLIENT_TOKEN: string;         // shared secret (optional; empty = no check)
+  CLIENT_TOKEN: string;         // shared secret (required unless PROACTIVE_PUSH_ALLOW_ANONYMOUS=true)
+  PROACTIVE_PUSH_ALLOW_ANONYMOUS?: string;
   HEARTBEAT_WINDOW_MS: string;
 }
 
@@ -66,9 +67,17 @@ function json(data: unknown, status = 200): Response {
 }
 
 function checkToken(req: Request, env: Env): Response | null {
-  if (!env.CLIENT_TOKEN) return null;
+  const expected = (env.CLIENT_TOKEN || '').trim();
+  if (!expected) {
+    // 未配置令牌 = fail-closed（生产默认拒绝）；只有显式开发开关才允许匿名。
+    if (String(env.PROACTIVE_PUSH_ALLOW_ANONYMOUS || '').trim().toLowerCase() === 'true') return null;
+    return json({
+      error: 'unauthorized',
+      hint: 'CLIENT_TOKEN not configured (fail-closed); set PROACTIVE_PUSH_ALLOW_ANONYMOUS=true only for local dev',
+    }, 503);
+  }
   const got = req.headers.get('X-Client-Token');
-  if (got !== env.CLIENT_TOKEN) return json({ error: 'unauthorized' }, 401);
+  if (got !== expected) return json({ error: 'unauthorized' }, 401);
   return null;
 }
 

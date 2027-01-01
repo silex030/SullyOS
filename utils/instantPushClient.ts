@@ -15,6 +15,12 @@ import { appendInstantTraceEntry } from './instantTraceLog';
 
 const log = makeDebugLogger('instant-push', 'InstantPush');
 
+/** 前端请求超时 signal（老浏览器没有 AbortSignal.timeout 时退回无超时）。 */
+const timeoutSignal = (ms: number): AbortSignal | undefined =>
+  typeof AbortSignal !== 'undefined' && typeof AbortSignal.timeout === 'function'
+    ? AbortSignal.timeout(ms)
+    : undefined;
+
 export const INSTANT_PUSH_CONFIG_KEY = 'instant_push_config_v1';
 
 // ── Diagnostics ────────────────────────────────────────────────────────────
@@ -412,7 +418,7 @@ export async function probeInstantWorkerVersion(
     return { ok: false, reachable: false, error: 'Worker URL 未配置或不是 https' };
   }
   try {
-    const res = await fetch(`${workerUrl}/version`, { method: 'GET' });
+    const res = await fetch(`${workerUrl}/version`, { method: 'GET', signal: timeoutSignal(15_000) });
     const { parsed } = await resolveSafeFetchText(res);
     if (!res.ok) {
       return { ok: false, reachable: true, error: parsed?.error?.message ?? `HTTP ${res.status}` };
@@ -447,6 +453,7 @@ export async function probeInstantWorkerCapabilities(
       method: 'POST',
       headers,
       body: '{}',
+      signal: timeoutSignal(15_000),
     });
     const { text, parsed } = await resolveSafeFetchText(res);
 
@@ -489,7 +496,7 @@ export async function probeInstantWorkerCapabilities(
  */
 export async function copyWorkerBundleToClipboard(bundleName: string): Promise<void> {
   const base = import.meta.env.BASE_URL || '/';
-  const res = await fetch(`${base}${bundleName}`);
+  const res = await fetch(`${base}${bundleName}`, { signal: timeoutSignal(30_000) });
   if (!res.ok) throw new Error(`HTTP ${res.status}`);
   const text = await res.text();
   await navigator.clipboard.writeText(text);
@@ -525,7 +532,7 @@ export function buildDenoLoaderSnippet(site?: string): string {
     '// 整段贴进 Playground 即可, 之后无需手动更新 worker。',
     'export {}; // 标记为 module, 顶层 await 才合法',
     `const SITE = ${JSON.stringify(resolvedSite)};`,
-    'const code = await (await fetch(`${SITE}instant-worker.deno.bundle.js`, { cache: "no-store" })).text();',
+    'const code = await (await fetch(`${SITE}instant-worker.deno.bundle.js`, { cache: "no-store", signal: AbortSignal.timeout(15000) })).text();',
     'await import(`data:application/javascript;charset=utf-8,${encodeURIComponent(code)}`);',
     '',
   ].join('\n');
@@ -694,7 +701,7 @@ export async function sendInstantPush(
     // 让浏览器在进程被杀后仍努力送达。这一刻就是"安全可杀"，立刻通知 UI；不能
     // 等 await resolve —— worker 端 LLM + push 全跑完才回 200，那时 push 可能
     // 比 response 更早到达浏览器，UI 会出现"AI 回复都到了气泡还半透明"。
-    const fetchPromise = fetch(url, { method: 'POST', headers, body, keepalive: useKeepalive });
+    const fetchPromise = fetch(url, { method: 'POST', headers, body, keepalive: useKeepalive, signal: timeoutSignal(120_000) });
     options.onDispatched?.();
     const res = await fetchPromise;
     // res.text() 只能调一次 —— 拿原文后再 try parse JSON, 比先 json() 后 text() 灵活,
@@ -707,7 +714,7 @@ export async function sendInstantPush(
       const cfRay = res.headers.get('cf-ray') || undefined;
       const errMsg = parsed?.error?.message ?? `HTTP ${res.status}${res.statusText ? ' ' + res.statusText : ''}`;
       // 完整 URL 等敏感字段不进弹窗, 但写到 console 给本地开发者
-      log.error('HTTP failure', { url, status: res.status, statusText: res.statusText, body: rawText });
+      log.error('HTTP failure', { url, status: res.status, statusText: res.statusText, bodyBytes: rawText ? rawText.length : 0 });
       return {
         ok: false,
         error: errMsg,

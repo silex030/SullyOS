@@ -284,7 +284,13 @@ export class ShareExcerptBudget {
   }
 
   reserve(wantTokens?: number): ShareExcerptReservation {
-    const want = Math.min(this.perCall, positiveInt(wantTokens) ?? this.perCall);
+    // 模型给的 maxTokens 只是“希望上限”，不能因为报得比下限小就把整次调用判成预算耗尽；
+    // 至少按 minGrantTokens 发放，最终只受单次上限与本轮剩余额度约束。
+    const requested = positiveInt(wantTokens);
+    const want = Math.min(
+      this.perCall,
+      requested === null ? this.perCall : Math.max(requested, SHARE_EXCERPT_LIMITS.minGrantTokens),
+    );
     const grant = Math.min(want, this.remaining);
     if (grant < SHARE_EXCERPT_LIMITS.minGrantTokens) {
       return { ok: false, reason: 'TURN_BUDGET_EXHAUSTED', remaining: this.remaining, snapshot: this.snapshot() };

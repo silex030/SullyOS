@@ -116,6 +116,18 @@ const looksLikeNetworkError = (message: string) => (
 );
 
 /** 把 URL 拆成 origin/host，拆不动（相对路径、拼错）时用当前页面兜底。 */
+/**
+ * 调试日志里的 URL 脱敏：去掉 userinfo、query 与 hash（高德 key / 签名参数都在 query 里）。
+ */
+export const redactUrlForLog = (url: string): string => {
+    try {
+        const u = new URL(url);
+        return `${u.protocol}//${u.host}${u.pathname}`;
+    } catch {
+        return '<invalid-url>';
+    }
+};
+
 export const parseTargetUrl = (url: string, base?: string): { ok: boolean; origin: string; host: string; protocol: string; href: string } => {
     try {
         const parsed = new URL(url, base || (typeof location !== 'undefined' ? location.href : undefined));
@@ -268,7 +280,7 @@ export const buildFetchFailureDetail = (
     const method = (ctx.method || 'GET').toUpperCase();
 
     const lines: string[] = [];
-    lines.push(`URL: ${ctx.url}`);
+    lines.push(`URL: ${redactUrlForLog(ctx.url)}`);
     const durationText = typeof ctx.durationMs === 'number' ? ` · 失败于 ${ctx.durationMs}ms` : '';
     lines.push(`请求: ${method}${durationText}`);
     lines.push(`错误: ${name}: ${message}`);

@@ -18,6 +18,7 @@ import { resolveBibiImageMap } from '../features/friend-feed/bibiImageMap';
 import { buildIdentityList } from '../features/friend-feed/identities';
 import { exportBackup, parseBackup } from '../features/friend-feed/backup';
 import { saveProductionFeed } from '../features/friend-feed/service';
+import { shareOrDownloadFile } from '../utils/shareExport';
 import type { FriendFeedIdentity, FriendFeedPost } from '../features/friend-feed/types';
 
 /** 设备主人的提醒 id：应用级常量，稳定且不随发帖身份切换改变。 */
@@ -171,13 +172,14 @@ export default function FriendFeedApp() {
     const handleExport = React.useCallback(() => {
         const ctrl = ctrlRef.current;
         if (!ctrl) return;
-        const blob = new Blob([JSON.stringify(exportBackup(ctrl.state))], { type: 'application/json' });
-        const url = URL.createObjectURL(blob);
-        const a = document.createElement('a');
-        a.href = url;
-        a.download = 'bibi-backup.json';
-        a.click();
-        setTimeout(() => URL.revokeObjectURL(url), 5000);
+        void shareOrDownloadFile({
+            content: JSON.stringify(exportBackup(ctrl.state)),
+            fileName: 'bibi-backup.json',
+            mimeType: 'application/json',
+            shareTitle: '哔哔备份',
+        }).catch((e) => {
+            setError(e instanceof Error ? e.message : String(e));
+        });
     }, []);
 
     const handleImport = React.useCallback((file: File) => {

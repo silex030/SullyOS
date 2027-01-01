@@ -202,9 +202,16 @@ function json(data, status = 200) {
   });
 }
 function checkToken(req, env) {
-  if (!env.CLIENT_TOKEN) return null;
+  const expected = (env.CLIENT_TOKEN || "").trim();
+  if (!expected) {
+    if (String(env.PROACTIVE_PUSH_ALLOW_ANONYMOUS || "").trim().toLowerCase() === "true") return null;
+    return json({
+      error: "unauthorized",
+      hint: "CLIENT_TOKEN not configured (fail-closed); set PROACTIVE_PUSH_ALLOW_ANONYMOUS=true only for local dev"
+    }, 503);
+  }
   const got = req.headers.get("X-Client-Token");
-  if (got !== env.CLIENT_TOKEN) return json({ error: "unauthorized" }, 401);
+  if (got !== expected) return json({ error: "unauthorized" }, 401);
   return null;
 }
 async function readJson(req) {

@@ -13,7 +13,8 @@
 //     换取单个 JSON 文件的可移植性。
 //
 // 通用部分已提炼为 @rei-standard/blob-store（store 单例见 ./blobStore.ts），本文件是
-// 薄壳（导出名与签名不变，逐个委托 SDK，React hook 委托 react 子路径的 useBlobUrl）
+// 薄壳（导出名与签名不变，逐个委托 SDK；React hook 在 SDK 语义上补令牌身份校验
+// 以屏蔽切换首帧的旧 objectURL）
 // + SullyOS 特有逻辑（引用扫描删除、外观预设迁移、hook 里的内置样板房分支）。
 // 新令牌的 id 是 SDK 生成的 `b_` 前缀；存量 `img_` 令牌照常读取，无需迁移。
 //
@@ -21,7 +22,7 @@
 // 的可移植令牌会按当前部署 BASE_URL 解开，避免备份跨域/跨壳恢复后家具路径失效。
 // 惰性迁移由各消费方（壁纸加载、进入小屋）在读到 data: 时顺手 put 成 Blob 完成。
 
-import { useBlobUrl } from '@rei-standard/blob-store/react';
+import { useEffect, useRef, useState } from 'react';
 import { dataUrlToBlob, blobToDataUrl, hashBlob } from '@rei-standard/blob-store';
 import { DB } from './db';
 import { blobStore } from './blobStore';
@@ -341,15 +342,50 @@ export async function resolveBlobRefsDeep(root: unknown): Promise<void> {
 
 /**
  * 把一个图片字段值解析成可直接用于 <img src>/CSS url() 的字符串。
- *   · blobref 令牌 → 交给 SDK 读 Blob 建 objectURL，组件卸载 / value 变化时 revoke，绝不泄漏；
+ *   · blobref 令牌 → 读 Blob 建 objectURL，组件卸载 / value 变化时 revoke，绝不泄漏；
  *     解析完成前返回 undefined —— 首帧无图、令牌间切换时先空一帧再出新图，
  *     绝不把上一个（已 revoke 的）objectURL 吐给渲染层；
  *   · builtin-room-asset 令牌 / 旧样板房绝对 URL → 当前部署下的内置资源 URL；
  *   · 其它（data: / http(s) / 渐变 / undefined）→ 渲染期直接透传，不等 effect、无一帧滞后。
+ *
+ * 没有直接用 SDK 的 useBlobUrl：它在 value 从令牌 A 切到令牌 B 的首帧仍返回 A 的
+ * objectURL（A 的 effect cleanup 已先把它 revoke 掉）。这里把解析结果连同「属于哪个
+ * 令牌」一起存，只有与当前令牌匹配的 objectURL 才放行。
  * 语义契约钉在 ./blobRefHook.contract.test.ts。
  */
 export function useBlobRefUrl(value: string | undefined | null): string | undefined {
-    // builtin 分支在 SDK 之前解析；blobref 令牌绕过它直接交给 SDK。
+    // builtin 分支在 SDK 之前解析；blobref 令牌绕过它直接解析。
     const resolved = isBlobRef(value) ? value : resolveBuiltinRoomAssetUrl(value);
-    return useBlobUrl(blobStore, resolved);
+    const isRef = isBlobRef(resolved);
+    const [, setRevision] = useState(0);
+    // 当前仍有效的 objectURL 及其所属令牌。cleanup 同步置空，所以令牌 A → B → A
+    // 中途切回时不会读到已 revoke 的 urlA（state 里可能还留着旧值）。
+    const liveUrl = useRef<{ ref: string; url: string } | null>(null);
+
+    useEffect(() => {
+        if (!isRef || !resolved) return;
+        let alive = true;
+        let objectUrl: string | undefined;
+        blobStore.get(resolved).then(blob => {
+            if (!alive) return;
+            if (blob) {
+                objectUrl = URL.createObjectURL(blob);
+                liveUrl.current = { ref: resolved, url: objectUrl };
+                setRevision(n => n + 1);
+            } else {
+                liveUrl.current = null;
+            }
+        }, () => {
+            if (alive) liveUrl.current = null;
+        });
+        return () => {
+            alive = false;
+            if (objectUrl) URL.revokeObjectURL(objectUrl);
+            if (liveUrl.current?.url === objectUrl) liveUrl.current = null;
+        };
+    }, [resolved, isRef]);
+
+    if (!isRef) return resolved ?? undefined;
+    const entry = liveUrl.current;
+    return entry && entry.ref === resolved ? entry.url : undefined;
 }

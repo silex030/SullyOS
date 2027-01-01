@@ -532,3 +532,82 @@ describe('SharePanel 跨入口意图代次（redesign-v1 D：后发意图使旧�
     expect(onApply.mock.calls[0][0]).toEqual(IMPORTED);
   });
 });
+
+describe('SharePanel 应用前校验与文件选择框复位', () => {
+  it('非法预览样式点应用被拒绝：不调用 onApply 并给出中文错误', async () => {
+    const onApply = vi.fn();
+    let api: any = null;
+    await act(async () => {
+      root.render(
+        createElement(SharePanel, {
+          target: 'collaboration',
+          current: CURRENT,
+          onApply,
+          registerApi: (a: any) => {
+            api = a;
+          },
+        }),
+      );
+    });
+    await act(async () => {
+      api.loadPreview({ ...IMPORTED, borderRadiusPx: 36, background: 'red' });
+    });
+    await act(async () => {
+      api.apply();
+    });
+    expect(onApply).not.toHaveBeenCalled();
+    const alert = container.querySelector('[role="alert"]');
+    expect(alert?.textContent ?? '').toContain('未应用');
+  });
+
+  it('选中文件后清空 input.value，同一文件可再次触发 change 导入', async () => {
+    const onApply = vi.fn();
+    await act(async () => {
+      root.render(
+        createElement(SharePanel, {
+          target: 'story-reading',
+          current: CURRENT,
+          onApply,
+        }),
+      );
+    });
+    const input = container.querySelector('input[aria-label="导入分享包"]') as HTMLInputElement | null;
+    expect(input).not.toBeNull();
+    const proto = Object.getOwnPropertyDescriptor(window.HTMLInputElement.prototype, 'value')!;
+    const setValues: string[] = [];
+    Object.defineProperty(input!, 'value', {
+      configurable: true,
+      get() {
+        return proto.get!.call(this);
+      },
+      set(value: string) {
+        setValues.push(value);
+        proto.set!.call(this, value);
+      },
+    });
+    const { buildSharePackage, serializeSharePackage } = await import('./package');
+    const text = serializeSharePackage(buildSharePackage(IMPORTED, 'story-reading'));
+    let textCalls = 0;
+    const fakeFile = {
+      name: 'same.json',
+      size: 128,
+      text: async () => {
+        textCalls += 1;
+        return text;
+      },
+    } as unknown as File;
+    const selectFile = async () => {
+      Object.defineProperty(input!, 'files', { configurable: true, value: [fakeFile] });
+      await act(async () => {
+        input!.dispatchEvent(new window.Event('change', { bubbles: true }));
+        await new Promise<void>((resolve) => setTimeout(resolve, 0));
+      });
+    };
+    await selectFile();
+    expect(textCalls).toBe(1);
+    expect(setValues).toContain('');
+    await selectFile();
+    expect(textCalls).toBe(2);
+    expect(previewTarget()!.style.getPropertyValue('--ap-share-radius')).toBe('16px');
+  });
+});

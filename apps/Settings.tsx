@@ -241,7 +241,7 @@ const flushMcpToolConfigSync = () => {
 const mcpTestCooldown = new Map<string, number>();
 const MCP_TEST_COOLDOWN_MS = 10_000;
 
-const McpServersCard: React.FC<{
+export const McpServersCard: React.FC<{
     addToast: (msg: string, type?: any) => void;
     /** 服务器清单或「原生 tools」开关变了 → 让主动消息那边把新配置重传上云 */
     onMcpConfigChanged?: () => void;
@@ -255,11 +255,8 @@ const McpServersCard: React.FC<{
     // MCP 调用策略：每轮工具循环次数上限 / 结果跨轮保留轮次 / 懒加载（省 token）
     const [mcpSettings, setMcpSettingsState] = useState<McpSettings>(() => loadMcpSettings());
     const persistMcpSettings = (patch: Partial<McpSettings>) => {
-        setMcpSettingsState(prev => {
-            const next = { ...prev, ...patch };
-            saveMcpSettings(next);
-            return next;
-        });
+        setMcpSettingsState(prev => ({ ...prev, ...patch }));
+        saveMcpSettings(patch);
     };
 
     // relay 默认化的一次性存量迁移：公网条目翻回默认走中转（本机/私网不动），只跑一次。

@@ -50,7 +50,15 @@ function json(data, status = 200) {
 
 function checkWakeToken(req, env) {
   const expected = (env.WAKE_BRIDGE_TOKEN || '').trim();
-  if (!expected) return null; // 未配置令牌 = 开发模式放行
+  if (!expected) {
+    // 未配置令牌 = fail-closed（生产默认拒绝）：漏配 env 时不能变成公开唤醒桥。
+    // 只有显式开发开关才允许匿名——本地调试设 WAKE_BRIDGE_ALLOW_ANONYMOUS=true。
+    if (String(env.WAKE_BRIDGE_ALLOW_ANONYMOUS || '').trim().toLowerCase() === 'true') return null;
+    return json({
+      error: 'unauthorized',
+      hint: 'WAKE_BRIDGE_TOKEN not configured (fail-closed); set WAKE_BRIDGE_ALLOW_ANONYMOUS=true only for local dev',
+    }, 503);
+  }
   const header = req.headers.get('x-wake-token') || '';
   const bearer = (req.headers.get('authorization') || '').replace(/^Bearer\s+/i, '');
   if (header === expected || bearer === expected) return null;
@@ -61,15 +69,41 @@ function internalBase(env, key, fallback) {
   return (env[key] || fallback).replace(/\/+$/, '');
 }
 
-async function forward(target, path, payload, env) {
+// /relay 只放行两个上游实际需要的路由；其余一律拒绝。path 必须留在目标
+// origin 内（拒 //host 与 ../ 越界），再按规范化后的 pathname 做白名单比对。
+const RELAY_WHITELIST = {
+  'instant-push': new Set(['/instant-chat']),
+  'proactive-push': new Set(['/subscribe', '/unsubscribe', '/heartbeat', '/status', '/test']),
+};
+
+function resolveRelayPath(to, rawPath) {
+  const allowed = RELAY_WHITELIST[to];
+  if (!allowed) return null;
+  const path = String(rawPath || '').trim();
+  if (!path.startsWith('/') || path.startsWith('//')) return null;
+  let parsed;
+  try {
+    parsed = new URL(path, 'http://relay.internal');
+  } catch {
+    return null;
+  }
+  if (parsed.origin !== 'http://relay.internal') return null;
+  if (!allowed.has(parsed.pathname)) return null;
+  return `${parsed.pathname}${parsed.search}`;
+}
+
+async function forward(target, path, payload, env, { withClientToken = false } = {}) {
+  const headers = {
+    'content-type': 'application/json',
+    'user-agent': 'sullyos-wake-bridge',
+  };
+  // 只在已通过白名单校验的路径上附带服务端内部令牌。
+  if (withClientToken && env.AMSG_CLIENT_TOKEN) headers['x-client-token'] = env.AMSG_CLIENT_TOKEN;
   const res = await fetch(`${target}${path}`, {
     method: 'POST',
-    headers: {
-      'content-type': 'application/json',
-      ...(env.AMSG_CLIENT_TOKEN ? { 'x-client-token': env.AMSG_CLIENT_TOKEN } : {}),
-      'user-agent': 'sullyos-wake-bridge',
-    },
+    headers,
     body: JSON.stringify(payload),
+    signal: AbortSignal.timeout(30000),
   });
   return { status: res.status, body: await res.text().catch(() => '') };
 }
@@ -85,7 +119,7 @@ async function handleWake(req, env) {
     payload.message = title ? `${title}\n${message}` : message;
   }
   delete payload.title;
-  const out = await forward(instant, '/instant-chat', payload, env);
+  const out = await forward(instant, '/instant-chat', payload, env, { withClientToken: true });
   return json({
     ok: out.status >= 200 && out.status < 300,
     status: out.status,
@@ -98,7 +132,7 @@ async function handleRelay(req, env) {
   let body;
   try { body = await req.json(); } catch { return json({ error: 'invalid json' }, 400); }
   const to = String((body && body.to) || '').trim();
-  const path = String((body && body.path) || '/').trim();
+  const rawPath = String((body && body.path) || '/').trim();
   const payload = (body && body.payload) || {};
   const targets = {
     'instant-push': internalBase(env, 'INSTANT_PUSH_URL', 'http://127.0.0.1:8831'),
@@ -106,8 +140,12 @@ async function handleRelay(req, env) {
   };
   const target = targets[to];
   if (!target) return json({ error: 'to must be instant-push | proactive-push' }, 400);
-  if (!path.startsWith('/')) return json({ error: 'path must start with /' }, 400);
-  const out = await forward(target, path, payload, env);
+  if (!rawPath.startsWith('/')) return json({ error: 'path must start with /' }, 400);
+  const path = resolveRelayPath(to, rawPath);
+  if (!path) {
+    return json({ error: 'path not allowed for relay', allowed: Array.from(RELAY_WHITELIST[to] || []) }, 400);
+  }
+  const out = await forward(target, path, payload, env, { withClientToken: true });
   return json({ ok: out.status >= 200 && out.status < 300, status: out.status, detail: out.body.slice(0, 300) });
 }
 

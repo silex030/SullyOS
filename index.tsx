@@ -2,6 +2,7 @@ import React from 'react';
 import ReactDOM from 'react-dom/client';
 import App from './App';
 import { installTranslateCrashGuard } from './utils/translateCrashGuard';
+import { installGlobalErrorReporting } from './utils/globalErrorReporting';
 import { ActiveMsgRuntime } from './utils/activeMsgRuntime';
 import { KeepAlive } from './utils/keepAlive';
 import { ProactiveChat } from './utils/proactiveChat';
@@ -9,6 +10,9 @@ import { VRScheduler } from './utils/vrWorld/scheduler';
 import { installIOSStandaloneWorkaround } from './utils/iosStandalone';
 import { installWakeListener } from './utils/proactivePushConfig';
 import { LazyMotion, MotionConfig, motionFeatures } from './utils/motion';
+
+// 未处理的 Promise 拒绝纳入 console.error 通道（OSContext 会同步写进系统日志）。
+installGlobalErrorReporting();
 
 // Register the keep-alive Service Worker early so it's ready before any AI calls.
 KeepAlive.init().then(() => {

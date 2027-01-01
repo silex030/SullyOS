@@ -41,7 +41,8 @@ export interface BuildSnapshotOpts {
   loadSchedule?: () => Promise<string | null>;
 }
 
-const FALLBACK_TZ = 'Asia/Shanghai';
+/** 设备时区也取不到时的最后兜底（与投影层的 UTC 分支一致）。 */
+const FALLBACK_TZ = 'UTC';
 const ROOM_PLATE_MAX_LEN = 2000;
 const MAX_NEWS_FACTS = 3;
 const MAX_EPISODES = 5;
@@ -60,14 +61,23 @@ type FactDraft =
     }
   | { kind: 'given'; fact: AirpFact };
 
+function readDeviceTimeZone(): string | undefined {
+  try {
+    const tz = Intl.DateTimeFormat().resolvedOptions().timeZone;
+    return typeof tz === 'string' && tz.trim().length > 0 ? tz.trim() : undefined;
+  } catch {
+    return undefined;
+  }
+}
+
 function resolveTzId(char: CharacterProfile): string {
   try {
     const tz = resolveCharTimeZone(char);
     if (typeof tz === 'string' && tz.trim().length > 0) return tz.trim();
   } catch {
-    /* 取不到就回落固定时区 */
+    /* 角色时区读不到 → 与主聊天/设备一致，回落设备时区 */
   }
-  return FALLBACK_TZ;
+  return readDeviceTimeZone() ?? FALLBACK_TZ;
 }
 
 function readLocationLabel(char: CharacterProfile): string | undefined {
@@ -548,7 +558,7 @@ export async function buildAirpRuntimeSnapshot(
       charId: typeof char?.id === 'string' ? char.id : '',
       builtAt,
       autonomyLevel: 2,
-      scene: { now: builtAt, tzId: FALLBACK_TZ },
+      scene: { now: builtAt, tzId: resolveTzId(char) },
       facts: [],
       knowledge: [],
       recentEventSummaries: [],

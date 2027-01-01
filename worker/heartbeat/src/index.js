@@ -50,7 +50,15 @@ function json(data, status = 200) {
 
 function checkAuth(req, env) {
   const expected = (env.AMSG_CLIENT_TOKEN || '').trim();
-  if (!expected) return null; // 未配置令牌 = 开发模式放行
+  if (!expected) {
+    // 未配置令牌 = fail-closed（生产默认拒绝）：漏配 env 时不能变成公开心跳口。
+    // 只有显式开发开关才允许匿名——本地调试设 HEARTBEAT_ALLOW_ANONYMOUS=true。
+    if (String(env.HEARTBEAT_ALLOW_ANONYMOUS || '').trim().toLowerCase() === 'true') return null;
+    return json({
+      error: 'unauthorized',
+      hint: 'AMSG_CLIENT_TOKEN not configured (fail-closed); set HEARTBEAT_ALLOW_ANONYMOUS=true only for local dev',
+    }, 503);
+  }
   const header = req.headers.get('x-client-token') || '';
   const bearer = (req.headers.get('authorization') || '').replace(/^Bearer\s+/i, '');
   if (header === expected || bearer === expected) return null;

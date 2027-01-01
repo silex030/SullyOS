@@ -735,10 +735,24 @@ export function Room3DHome({
       return true;
     };
     void (async () => {
-      const result = await store.save(myCharId, snapshot, {
+      let result = await store.save(myCharId, snapshot, {
         expectedRev: rev,
         // 空槽首次保存传 null（仅空槽可写）；之后带上次同步的 rev，防多 tab 覆盖
       });
+      // 连点保存 / 保存后才收到前一次自身确认：开始时捕获的 rev 可能已过期，
+      // 而磁盘上的 storedRev 正是本实例刚被有序栅栏接受的最新 rev。这属于
+      // “自冲突”，用最新 rev 重试一次本地快照，避免误入 conflict 分支丢弃
+      // 本地编辑并误报“另一处有更新”；真正的外部更新（storedRev 不是本地
+      // 已知 rev）仍按冲突载入胜出版本。
+      if (
+        result.status === 'conflict' &&
+        leaseRef.current!.isOperationCurrent(lease) &&
+        typeof result.storedRev === 'string' &&
+        result.storedRev !== rev &&
+        result.storedRev === slotMetaRef.current.rev
+      ) {
+        result = await store.save(myCharId, snapshot, { expectedRev: result.storedRev });
+      }
       if (!mountedRef.current) return; // 卸载：盘已写旧槽，无回调
       if (!leaseRef.current!.isOperationCurrent(lease)) {
         // 迟到：绝不触碰 items/选择/notice/onSaved。

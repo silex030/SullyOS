@@ -20,8 +20,9 @@ export default defineConfig({
       'vps-backend/**/*.test.ts',
       'apps/**/*.test.{ts,tsx}',
       'components/**/*.test.{ts,tsx}',
+      'features/**/*.test.{ts,tsx}',
     ],
-    // apps、components 内的 React 单测各自按文件头 @vitest-environment 按需切 jsdom，node 环境文件不受影响
+    // apps、components、features 内的 React 单测各自按文件头 @vitest-environment 按需切 jsdom，node 环境文件不受影响
     exclude: ['node_modules', '**/node_modules/**', '.worktrees', 'dist'],
   },
 });

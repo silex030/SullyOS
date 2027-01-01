@@ -549,6 +549,12 @@ export interface PostProcessCtx {
      * 缺省 / 空数组 = 这一轮没有转述，整段跳过，行为跟历史一致。
      */
     autonomyToldIds?: string[];
+    /**
+     * 可选：本轮生成的中止信号（useChatAI 传当前轮的 AbortController.signal）。
+     * 切角色 / 新一轮顶掉旧轮后：后处理不再调模型（safeFetchJson 带 signal）、
+     * 不再写库（persistMessage 直接忽略）、也不再碰 UI/状态回调。
+     */
+    signal?: AbortSignal;
 }
 
 /**
@@ -609,27 +615,64 @@ export async function applyAssistantPostProcessing(
         reasoningContent: pushReasoningContent,
         messageTimestamp,
         imageGen,
+        signal,
     } = ctx;
     const { baseUrl, headers, effectiveApi } = api;
-    // 拟人打字延迟：流式预览已实时展示过气泡时（instantRender）跳过，避免二次慢放
+    const isCancelled = (): boolean => !!signal?.aborted;
+    const cancelledError = (): Error => {
+        const err = new Error('aborted');
+        err.name = 'AbortError';
+        return err;
+    };
+    const assertAlive = () => {
+        if (isCancelled()) throw cancelledError();
+    };
+    if (isCancelled()) return;
+    // 拟人打字延迟：流式预览已实时展示过气泡时（instantRender）跳过，避免二次慢放；
+    // 轮次已作废时立即返回（旧轮只剩空转，不拖住任何东西）。
     const typingPause = (ms: number): Promise<void> =>
-        instantRender ? Promise.resolve() : new Promise(r => setTimeout(r, ms));
+        instantRender || isCancelled() ? Promise.resolve() : new Promise(r => setTimeout(r, ms));
     // 统一落库入口：ctx.messageTimestamp（若有）盖到每条消息上，保证同一轮拆出的
     // 正文 / 表情 / 卡片 / 系统提示时间戳一致；没传则维持 DB.saveMessage 默认（写库当刻）。
     // 全函数落库一律走这里，别直接调 DB.saveMessage——漏一处就会出现气泡时间戳互相打架。
-    const persistMessage: typeof DB.saveMessage = (msg) =>
-        DB.saveMessage(messageTimestamp != null ? { ...msg, timestamp: messageTimestamp } : msg);
+    // 轮次已作废（切角色 / 新一轮）时直接丢弃，旧后处理不再写任何库。
+    const persistMessage: typeof DB.saveMessage = (msg) => {
+        if (isCancelled()) return Promise.resolve(0);
+        return DB.saveMessage(messageTimestamp != null ? { ...msg, timestamp: messageTimestamp } : msg);
+    };
     const {
-        setMessages,
-        addToast,
-        notifyScheduleChangeFailed,
-        setRecallStatus = () => {},
-        setSearchStatus = () => {},
-        setDiaryStatus = () => {},
-        setXhsStatus = () => {},
-        updateTokenUsage = () => {},
+        setMessages: rawSetMessages,
+        addToast: rawAddToast,
+        notifyScheduleChangeFailed: rawNotifyScheduleChangeFailed,
+        setRecallStatus: rawSetRecallStatus = () => {},
+        setSearchStatus: rawSetSearchStatus = () => {},
+        setDiaryStatus: rawSetDiaryStatus = () => {},
+        setXhsStatus: rawSetXhsStatus = () => {},
+        updateTokenUsage: rawUpdateTokenUsage = () => {},
         musicHooks,
     } = hooks;
+    // 取消后旧轮的 UI/状态回调一律不碰（新轮可能正准备重用这些状态）。
+    const setMessages = (msgs: Message[]) => { if (!isCancelled()) rawSetMessages(msgs); };
+    const addToast = (msg: string, type: 'info' | 'success' | 'error') => { if (!isCancelled()) rawAddToast(msg, type); };
+    const notifyScheduleChangeFailed = rawNotifyScheduleChangeFailed
+        ? (note: string) => { if (!isCancelled()) rawNotifyScheduleChangeFailed(note); }
+        : undefined;
+    const setRecallStatus = (s: string) => { if (!isCancelled()) rawSetRecallStatus(s); };
+    const setSearchStatus = (s: string) => { if (!isCancelled()) rawSetSearchStatus(s); };
+    const setDiaryStatus = (s: string) => { if (!isCancelled()) rawSetDiaryStatus(s); };
+    const setXhsStatus = (s: string) => { if (!isCancelled()) rawSetXhsStatus(s); };
+    const updateTokenUsage = (data: any, msgCount: number, pass: string) => {
+        if (!isCancelled()) rawUpdateTokenUsage(data, msgCount, pass);
+    };
+    // 二轮 / 后续所有 LLM 调用统一走这里：带本轮取消信号，取消后不再发请求、
+    // 也不再处理响应（AbortError 让当前分支直接收口）。
+    const postFetch = async (...args: Parameters<typeof safeFetchJson>): Promise<any> => {
+        assertAlive();
+        const [url, options, ...rest] = args;
+        const data = await safeFetchJson(url, signal ? { ...options, signal } : options, ...rest);
+        assertAlive();
+        return data;
+    };
     const {
         xsecTokenCache: xsecTokenCacheRef,
         commentUserIdCache: commentUserIdCacheRef,
@@ -808,6 +851,7 @@ export async function applyAssistantPostProcessing(
     // 把一段文本 (parseAndExecuteActions / HTML 之外的部分) 渲染成气泡并落库 —— 双语 / 表情 / 引用 / 分段
     // 与原 inline 末尾逻辑一致。抽出来是为了让"执行功能前的本轮正文 A"能在二轮前先展示, 二轮结果 B 复用同一套。
     const renderAndPersist = async (rawContent: string, firstThinkingChain: string | null): Promise<void> => {
+        if (isCancelled()) return;
         let firstMeta: any = firstThinkingChain ? { thinkingChain: firstThinkingChain } : null;
         const takeMeta = (base: any): any => {
             const merged = firstMeta ? { ...(base || {}), ...firstMeta } : base;
@@ -821,7 +865,9 @@ export async function applyAssistantPostProcessing(
         // 编了个不存在的名字，或者用户在上次打包之后删了 / 改名了这个表情。
         // 降级文案跟横幅那边（sanitizeIntoSegments 的 [表情：x]）对齐，锁屏看到什么点进去就是什么。
         const sendEmojiBubble = async (name: string): Promise<void> => {
+            if (isCancelled()) return;
             await typingPause(Math.random() * 500 + 300);
+            if (isCancelled()) return;
             const foundEmoji = resolveEmojiForSend(name, emojis, ctx.categories);
             if (foundEmoji) {
                 await persistMessage({ charId: char.id, role: 'assistant', type: 'emoji', content: foundEmoji.url, metadata: takeMeta(mcdInheritMeta) } as any);
@@ -882,6 +928,7 @@ export async function applyAssistantPostProcessing(
             // 翻译标签之外的普通文本段：splitResponse 按出现顺序拆出文字 / 表情逐条发
             const renderPlainSegment = async (segment: string): Promise<void> => {
                 for (const part of ChatParser.splitResponse(segment)) {
+                    if (isCancelled()) return;
                     if (part.type === 'emoji') {
                         await sendEmojiBubble(part.content);
                         continue;
@@ -891,8 +938,10 @@ export async function applyAssistantPostProcessing(
                     const chunks = ChatParser.chunkText(cleaned);
                     for (const chunk of chunks) {
                         if (!chunk) continue;
+                        if (isCancelled()) return;
                         const replyData = globalMsgIndex === 0 ? aiReplyTarget : undefined;
                         await typingPause(Math.min(Math.max(chunk.length * 50, 500), 2000));
+                        if (isCancelled()) return;
                         await persistMessage({ charId: char.id, role: 'assistant', type: 'text', content: chunk, replyTo: replyData, metadata: takeMeta(mcdInheritMeta) } as any);
                         setMessages(await DB.getRecentMessagesByCharId(char.id, 200));
                         globalMsgIndex++;
@@ -904,8 +953,10 @@ export async function applyAssistantPostProcessing(
             let tagMatch;
 
             while ((tagMatch = tagPattern.exec(content)) !== null) {
+                if (isCancelled()) return;
                 const textBefore = content.slice(lastIndex, tagMatch.index).trim();
                 if (textBefore) await renderPlainSegment(textBefore);
+                if (isCancelled()) return;
 
                 // 混进 <原文>/<译文> 里的表情标签剥出来，紧跟这条双语气泡之后发
                 const inlineEmojis: string[] = [];
@@ -919,11 +970,15 @@ export async function applyAssistantPostProcessing(
                         : (originalText || translatedText);
                     const replyData = globalMsgIndex === 0 ? aiReplyTarget : undefined;
                     await typingPause(Math.min(Math.max(biContent.length * 30, 400), 2000));
+                    if (isCancelled()) return;
                     await persistMessage({ charId: char.id, role: 'assistant', type: 'text', content: biContent, replyTo: replyData, metadata: takeMeta(mcdInheritMeta) } as any);
                     setMessages(await DB.getRecentMessagesByCharId(char.id, 200));
                     globalMsgIndex++;
                 }
-                for (const name of inlineEmojis) await sendEmojiBubble(name);
+                for (const name of inlineEmojis) {
+                    if (isCancelled()) return;
+                    await sendEmojiBubble(name);
+                }
 
                 lastIndex = tagMatch.index + tagMatch[0].length;
             }
@@ -938,6 +993,7 @@ export async function applyAssistantPostProcessing(
             // 解析出的引用目标若不暂存就会随之丢失。挂到下一条真正落库的文字气泡上。
             let pendingReplyTarget: { id: number, content: string, name: string } | undefined;
             for (let partIndex = 0; partIndex < parts.length; partIndex++) {
+                if (isCancelled()) return;
                 const part = parts[partIndex];
 
                 if (part.type === 'emoji') {
@@ -951,9 +1007,11 @@ export async function applyAssistantPostProcessing(
                     if (allChunks.length === 0 && part.content.trim()) allChunks.push(part.content.trim());
 
                     for (let i = 0; i < allChunks.length; i++) {
+                        if (isCancelled()) return;
                         let chunk = allChunks[i];
                         const delay = Math.min(Math.max(chunk.length * 50, 500), 2000);
                         await typingPause(delay);
+                        if (isCancelled()) return;
 
                         let chunkReplyTarget: { id: number, content: string, name: string } | undefined;
                         const chunkQuoteMatch = chunk.match(QUOTE_RE_DOUBLE) || chunk.match(QUOTE_RE_SINGLE) || chunk.match(REPLY_RE_CN) || chunk.match(QUOTE_RE_NL);
@@ -1015,6 +1073,7 @@ export async function applyAssistantPostProcessing(
             || /\[\[XHS_MY_PROFILE\s*\]\]/.test(aiContent)
             || /\[\[XHS_DETAIL:\s*.+?\]\]/.test(aiContent);
         if (willRegenerate) await renderLeadIn(aiContent);
+        if (isCancelled()) return;
     }
 
     // 5. Handle Recall (Loop if needed)
@@ -1034,7 +1093,7 @@ export async function applyAssistantPostProcessing(
             setRecallStatus(`正在调阅 ${year}年${month}月 的详细档案...`);
             const recallMessages = [...fullMessages, ...(recallLeadIn ? [{ role: 'assistant', content: recallLeadIn }] : []), { role: 'user', content: `[系统: 已成功调取 ${year}-${month} 的详细日志]\n${rr.logsText}\n[系统: 现在请结合这些细节回答用户。保持对话自然。]` }];
             try {
-                data = await safeFetchJson(`${baseUrl}/chat/completions`, {
+                data = await postFetch(`${baseUrl}/chat/completions`, {
                     method: 'POST', headers,
                     body: JSON.stringify({ model: effectiveApi.model, messages: recallMessages, temperature: 0.8, max_tokens: 8000, stream: false })
                 }, 2, 0, { ...apiLogMeta, purpose: '调阅记忆' });
@@ -1051,6 +1110,7 @@ export async function applyAssistantPostProcessing(
         }
     }
     setRecallStatus('');
+    if (isCancelled()) return;
 
     // 5.5 Handle Active Search (主动搜索)
     const searchMatch = aiContent.match(/\[\[SEARCH:\s*(.+?)\]\]/);
@@ -1073,7 +1133,7 @@ export async function applyAssistantPostProcessing(
                     { role: 'user', content: `[系统: 搜索完成！以下是关于"${searchQuery}"的搜索结果]\n\n${sr.resultsText}\n\n[系统: 现在请根据这些真实信息回复用户。用自然的语气分享，比如"我刚搜了一下发现..."、"诶我看到说..."。不要再输出[[SEARCH:...]]了。]` }
                 ];
 
-                data = await safeFetchJson(`${baseUrl}/chat/completions`, {
+                data = await postFetch(`${baseUrl}/chat/completions`, {
                     method: 'POST', headers,
                     body: JSON.stringify({ model: effectiveApi.model, messages: searchMessages, temperature: 0.8, max_tokens: 8000, stream: false })
                 }, 2, 0, { ...apiLogMeta, purpose: '联网搜索' });
@@ -1102,6 +1162,7 @@ export async function applyAssistantPostProcessing(
     setSearchStatus('');
 
     aiContent = aiContent.replace(/\[\[SEARCH:.*?\]\]/g, '').trim();
+    if (isCancelled()) return;
 
     // 5.6 Handle Diary Writing (写日记到 Notion)
     const diaryStartMatch = aiContent.match(/\[\[DIARY_START:\s*(.+?)\]\]\n?([\s\S]*?)\[\[DIARY_END\]\]/);
@@ -1208,7 +1269,7 @@ export async function applyAssistantPostProcessing(
             { role: 'user', content: `[系统: ${reason}。请你：\n1. 先正常回应用户刚才说的话（用户还在等你回复！）\n2. 可以自然地提一下，比如"日记好像打不开诶"、"嗯...好像没找到"\n3. 继续正常聊天，用多条消息回复\n4. 严禁再输出[[READ_DIARY:...]]或[[FS_READ_DIARY:...]]标记]` }
         ];
         try {
-            data = await safeFetchJson(`${baseUrl}/chat/completions`, {
+            data = await postFetch(`${baseUrl}/chat/completions`, {
                 method: 'POST', headers,
                 body: JSON.stringify({ model: effectiveApi.model, messages: msgs, temperature: 0.8, max_tokens: 8000, stream: false })
             }, 2, 0, { ...apiLogMeta, purpose: '写日记' });
@@ -1261,7 +1322,7 @@ export async function applyAssistantPostProcessing(
                             { role: 'user', content: `[系统: 你翻开了自己 ${targetDate} 的日记，以下是你当时写的内容]\n\n${rdr.diaryText}\n\n[系统: 你已经看完了日记。现在请你：\n1. 先正常回应用户刚才说的话（这是最重要的！用户还在等你回复）\n2. 自然地把日记中的回忆融入你的回复中，比如"我想起来了那天..."、"看了日记才发现..."等\n3. 可以分享日记中有趣的细节，表达当时的情绪\n4. 用多条消息回复，别只说一句话就结束\n5. 严禁再输出[[READ_DIARY:...]]标记]` }
                         ];
 
-                        data = await safeFetchJson(`${baseUrl}/chat/completions`, {
+                        data = await postFetch(`${baseUrl}/chat/completions`, {
                             method: 'POST', headers,
                             body: JSON.stringify({ model: effectiveApi.model, messages: diaryMessages, temperature: 0.8, max_tokens: 8000, stream: false })
                         }, 2, 0, { ...apiLogMeta, purpose: '翻阅日记' });
@@ -1293,7 +1354,7 @@ export async function applyAssistantPostProcessing(
                             { role: 'user', content: `[系统: 你翻了翻日记本，发现 ${targetDate} 那天没有写日记。请你：\n1. 先正常回应用户刚才说的话（用户还在等你回复！）\n2. 自然地提到没找到那天的日记，比如"嗯...那天好像没写日记"、"翻了翻没找到诶"\n3. 用多条消息回复，保持对话自然\n4. 严禁再输出[[READ_DIARY:...]]标记]` }
                         ];
 
-                        data = await safeFetchJson(`${baseUrl}/chat/completions`, {
+                        data = await postFetch(`${baseUrl}/chat/completions`, {
                             method: 'POST', headers,
                             body: JSON.stringify({ model: effectiveApi.model, messages: nodiaryMessages, temperature: 0.8, max_tokens: 8000, stream: false })
                         }, 2, 0, { ...apiLogMeta, purpose: '翻阅日记' });
@@ -1435,7 +1496,7 @@ export async function applyAssistantPostProcessing(
                             { role: 'user', content: `[系统: 你翻开了自己 ${targetDate} 的日记（飞书），以下是你当时写的内容]\n\n${fsrdr.diaryText}\n\n[系统: 你已经看完了日记。现在请你：\n1. 先正常回应用户刚才说的话（这是最重要的！用户还在等你回复）\n2. 自然地把日记中的回忆融入你的回复中，比如"我想起来了那天..."、"看了日记才发现..."等\n3. 可以分享日记中有趣的细节，表达当时的情绪\n4. 用多条消息回复，别只说一句话就结束\n5. 严禁再输出[[FS_READ_DIARY:...]]标记]` }
                         ];
 
-                        data = await safeFetchJson(`${baseUrl}/chat/completions`, {
+                        data = await postFetch(`${baseUrl}/chat/completions`, {
                             method: 'POST', headers,
                             body: JSON.stringify({ model: effectiveApi.model, messages: diaryMessages, temperature: 0.8, max_tokens: 8000, stream: false })
                         }, 2, 0, { ...apiLogMeta, purpose: '翻阅日记' });
@@ -1461,7 +1522,7 @@ export async function applyAssistantPostProcessing(
                             { role: 'user', content: `[系统: 你翻了翻飞书日记本，发现 ${targetDate} 那天没有写日记。请你：\n1. 先正常回应用户刚才说的话（用户还在等你回复！）\n2. 自然地提到没找到那天的日记，比如"嗯...那天好像没写日记"、"翻了翻没找到诶"\n3. 用多条消息回复，保持对话自然\n4. 严禁再输出[[FS_READ_DIARY:...]]标记]` }
                         ];
 
-                        data = await safeFetchJson(`${baseUrl}/chat/completions`, {
+                        data = await postFetch(`${baseUrl}/chat/completions`, {
                             method: 'POST', headers,
                             body: JSON.stringify({ model: effectiveApi.model, messages: nodiaryMessages, temperature: 0.8, max_tokens: 8000, stream: false })
                         }, 2, 0, { ...apiLogMeta, purpose: '翻阅日记' });
@@ -1511,7 +1572,7 @@ export async function applyAssistantPostProcessing(
                         { role: 'user', content: `[系统: 你翻阅了${userProfile.name}的笔记，以下是内容:\n\n${rnr.noteText}\n\n请你：\n1. 先正常回应用户刚才说的话\n2. 自然地提到你看到的笔记内容，语气温馨，像不经意间看到的\n3. 可以对内容表示好奇、关心或共鸣\n4. 用多条消息回复，保持对话自然\n5. 严禁再输出[[READ_NOTE:...]]标记]` }
                     ];
 
-                    data = await safeFetchJson(`${baseUrl}/chat/completions`, {
+                    data = await postFetch(`${baseUrl}/chat/completions`, {
                         method: 'POST', headers,
                         body: JSON.stringify({ model: effectiveApi.model, messages: noteMessages, temperature: 0.8, max_tokens: 8000, stream: false })
                     }, 2, 0, { ...apiLogMeta, purpose: '翻阅笔记' });
@@ -1541,7 +1602,7 @@ export async function applyAssistantPostProcessing(
                         { role: 'user', content: `[系统: 你想看${userProfile.name}关于"${keyword}"的笔记，但没有找到。请你：\n1. 先正常回应用户刚才说的话\n2. 可以自然地提一下，比如"嗯，好像没找到那篇笔记"\n3. 继续正常聊天\n4. 严禁再输出[[READ_NOTE:...]]标记]` }
                     ];
 
-                    data = await safeFetchJson(`${baseUrl}/chat/completions`, {
+                    data = await postFetch(`${baseUrl}/chat/completions`, {
                         method: 'POST', headers,
                         body: JSON.stringify({ model: effectiveApi.model, messages: nonoteMessages, temperature: 0.8, max_tokens: 8000, stream: false })
                     }, 2, 0, { ...apiLogMeta, purpose: '翻阅笔记' });
@@ -1563,6 +1624,7 @@ export async function applyAssistantPostProcessing(
 
     aiContent = aiContent.replace(/\[\[READ_NOTE:.*?\]\]/g, '').trim();
 
+    if (isCancelled()) return;
     // 5.10 Handle XHS (小红书) Actions
     const xhsConf = resolveXhsConfig(char, realtimeConfig);
 
@@ -1583,7 +1645,7 @@ export async function applyAssistantPostProcessing(
                     { role: 'user', content: `[系统: 你在小红书搜索了"${keyword}"，以下是搜索结果]\n\n${xsr.notesText}\n\n[系统: 你已经看完了搜索结果（注意：以上只是摘要，想看某条笔记的完整正文可以用 [[XHS_DETAIL: noteId]]）。现在请你：\n1. 自然地分享你看到的内容，比如"我刚在小红书搜了一下..."、"诶小红书上有人说..."\n2. 可以评价、吐槽、分享感兴趣的内容\n3. 如果觉得某条笔记特别值得分享，可以用 [[XHS_SHARE: 序号]] 把它作为卡片分享给用户（序号从1开始），可以分享多条；不要手写“[你分享了小红书笔记]”及标题/作者/互动/简介，分享卡片必须使用该标记\n4. 如果想评论某条笔记，可以用 [[XHS_COMMENT: noteId | 评论内容]]\n5. 如果喜欢某条笔记，可以用 [[XHS_LIKE: noteId]] 点赞，[[XHS_FAV: noteId]] 收藏\n6. 如果想看某条笔记的完整内容和评论区，可以用 [[XHS_DETAIL: noteId]]\n7. 严禁再输出[[XHS_SEARCH:...]]标记]` }
                 ];
 
-                data = await safeFetchJson(`${baseUrl}/chat/completions`, {
+                data = await postFetch(`${baseUrl}/chat/completions`, {
                     method: 'POST', headers,
                     body: JSON.stringify({ model: effectiveApi.model, messages: xhsMessages, temperature: 0.8, max_tokens: 8000, stream: false })
                 }, 2, 0, { ...apiLogMeta, purpose: '小红书搜索' });
@@ -1629,7 +1691,7 @@ export async function applyAssistantPostProcessing(
                     { role: 'user', content: `[系统: 你刷了一会儿小红书首页，以下是你看到的内容]\n\n${xbr.notesText}\n\n[系统: 你已经看完了（注意：以上只是摘要，想看某条笔记的完整正文可以用 [[XHS_DETAIL: noteId]]）。现在请你：\n1. 像在跟朋友分享一样，随意聊聊你看到了什么有趣的\n2. 不用全部都提，挑你感兴趣的1-3条聊就行\n3. 可以吐槽、感叹、分享想法\n4. 如果觉得某条笔记特别值得分享，可以用 [[XHS_SHARE: 序号]] 把它作为卡片分享给用户（序号从1开始），可以分享多条；不要手写“[你分享了小红书笔记]”及标题/作者/互动/简介，分享卡片必须使用该标记\n5. 如果想发一条自己的笔记，可以用 [[XHS_POST: 标题 | 内容 | #标签1 #标签2]]\n6. 如果喜欢某条笔记，可以用 [[XHS_LIKE: noteId]] 点赞，[[XHS_FAV: noteId]] 收藏\n7. 如果想看某条笔记的完整内容和评论区，可以用 [[XHS_DETAIL: noteId]]\n8. 严禁再输出[[XHS_BROWSE]]标记]` }
                 ];
 
-                data = await safeFetchJson(`${baseUrl}/chat/completions`, {
+                data = await postFetch(`${baseUrl}/chat/completions`, {
                     method: 'POST', headers,
                     body: JSON.stringify({ model: effectiveApi.model, messages: xhsMessages, temperature: 0.8, max_tokens: 8000, stream: false })
                 }, 2, 0, { ...apiLogMeta, purpose: '小红书浏览' });
@@ -1651,6 +1713,7 @@ export async function applyAssistantPostProcessing(
     }
     aiContent = aiContent.replace(/\[\[XHS_BROWSE(?::.*?)?\]\]/g, '').trim();
 
+    if (isCancelled()) return;
     // 5.11 透视窗（[[PERSPECTIVE_QUERY / _SUMMARY]]）
     // char 查用户设备操作记录。二段 LLM 走主聊天 API（与小红书同一模式），
     // 数据量大时副 API 总结写回 perspective_summaries（下次走缓存，同批语义）。
@@ -1693,7 +1756,7 @@ ${material}
 3. 如果里面没什么值得说的，就轻轻带过（“瞄了一眼，你最近挺平静的”）
 4. 严禁再输出 [[PERSPECTIVE_QUERY]] 或 [[PERSPECTIVE_SUMMARY]] 标记]` },
                     ];
-                    data = await safeFetchJson(`${baseUrl}/chat/completions`, {
+                    data = await postFetch(`${baseUrl}/chat/completions`, {
                         method: 'POST', headers,
                         body: JSON.stringify({ model: effectiveApi.model, messages: perspMessages, temperature: 0.8, max_tokens: 8000, stream: false })
                     }, 2, 0, { ...apiLogMeta, purpose: '透视窗' });
@@ -1739,7 +1802,7 @@ ${material}
                         { role: 'user', content: `[系统: 透视窗这次没能用成：${reasonText[pr.reason] || pr.reason}。${pr.message ?? ''}
 请你自然地把刚才的话圆回来，不要装作已经看到了记录；不要解释系统细节；严禁再输出透视窗标记]` },
                     ];
-                    data = await safeFetchJson(`${baseUrl}/chat/completions`, {
+                    data = await postFetch(`${baseUrl}/chat/completions`, {
                         method: 'POST', headers,
                         body: JSON.stringify({ model: effectiveApi.model, messages: perspRetry, temperature: 0.8, max_tokens: 2000, stream: false })
                     }, 2, 0, { ...apiLogMeta, purpose: '透视窗-圆场' });
@@ -1756,6 +1819,7 @@ ${material}
         aiContent = aiContent.replace(/\[\[PERSPECTIVE_(?:QUERY|SUMMARY)(?::.*?)?\]\]/g, '').trim();
     }
 
+    if (isCancelled()) return;
     // Search/browse can replace aiContent with a second-pass LLM response, so scan that result too.
     const secondPassMimickedXhsShares = extractMimickedXhsShares(aiContent);
     aiContent = secondPassMimickedXhsShares.cleanedContent;
@@ -2063,7 +2127,7 @@ ${material}
                     { role: 'user', content: `[系统: 你打开了自己的小红书]\n\n你的小红书账号昵称: ${nickname || '未知'}${userId ? ` (userId: ${userId})` : ''}${profileSection}\n\n${gotProfile ? '你的笔记' : `搜索「${nickname}」找到的相关笔记`}:\n${feedsStr}\n\n[系统: ${gotProfile ? '以上是按角色归属保存的主页数据，序号已根据用户刚才的说法按相关性和时间排序。' : '注意，搜索结果可能包含别人的帖子，你需要辨别哪些是你自己发的（看作者名字）。'}现在请你：\n1. 如果用户说“刚才那个帖子”“之前那篇”或要求查看自己帖子的评论区，选择最符合时间/标题的候选并输出 [[XHS_DETAIL: noteId]]；不要只口头说去看。\n2. 如果多个候选同样符合、无法判断是哪条，就自然地向用户确认，不能猜。\n3. 普通查看主页时，可以自然地聊聊看到的内容。\n4. 如果想发新笔记，可以用 [[XHS_POST: 标题 | 内容 | #标签1 #标签2]]。\n5. 严禁再输出[[XHS_MY_PROFILE]]标记。]` }
                 ];
 
-                data = await safeFetchJson(`${baseUrl}/chat/completions`, {
+                data = await postFetch(`${baseUrl}/chat/completions`, {
                     method: 'POST', headers,
                     body: JSON.stringify({ model: effectiveApi.model, messages: xhsMessages, temperature: 0.8, max_tokens: 8000, stream: false })
                 }, 2, 0, { ...apiLogMeta, purpose: '小红书主页' });
@@ -2081,7 +2145,7 @@ ${material}
                     { role: 'assistant', content: cleanedForXhs },
                     { role: 'user', content: `[系统: 你打开了自己的小红书]\n\n你的小红书账号昵称: 未知${profileSection}\n\n搜索「」找到的相关笔记:\n（无法获取主页：请在设置-小红书中填写你的昵称或用户ID）\n\n[系统: 注意，搜索结果可能包含别人的帖子，你需要辨别哪些是你自己发的（看作者名字）。现在请你：\n1. 自然地聊聊你看到了什么，"我看了看我的小红书..."、"我之前发的那个帖子..."\n2. 如果想发新笔记，可以用 [[XHS_POST: 标题 | 内容 | #标签1 #标签2]]\n3. 如果想看某条笔记的详细内容，可以用 [[XHS_DETAIL: noteId]]\n4. 严禁再输出[[XHS_MY_PROFILE]]标记]` }
                 ];
-                data = await safeFetchJson(`${baseUrl}/chat/completions`, {
+                data = await postFetch(`${baseUrl}/chat/completions`, {
                     method: 'POST', headers,
                     body: JSON.stringify({ model: effectiveApi.model, messages: xhsMessages, temperature: 0.8, max_tokens: 8000, stream: false })
                 }, 2, 0, { ...apiLogMeta, purpose: '小红书主页' });
@@ -2100,7 +2164,7 @@ ${material}
                     { role: 'assistant', content: cleanedForXhs },
                     { role: 'user', content: `[系统: 你想打开自己的小红书，但这次连不上，什么都没加载出来]\n\n[系统: 现在请你：\n1. 先正常回应用户刚才说的话（用户还在等你回复！）\n2. 自然地提一句"小红书打不开/刷不出来"就好\n3. 你这次什么都没看到，不要描述任何笔记、数据或评论\n4. 严禁再输出[[XHS_MY_PROFILE]]标记]` }
                 ];
-                data = await safeFetchJson(`${baseUrl}/chat/completions`, {
+                data = await postFetch(`${baseUrl}/chat/completions`, {
                     method: 'POST', headers,
                     body: JSON.stringify({ model: effectiveApi.model, messages: xhsMessages, temperature: 0.8, max_tokens: 8000, stream: false })
                 }, 2, 0, { ...apiLogMeta, purpose: '小红书主页' });
@@ -2151,7 +2215,7 @@ ${material}
                         : `[系统: 你点开了一条小红书笔记的详情页（noteId=${noteId}）]\n\n${detailStr}\n\n[系统: 你已经看完了这条笔记的完整内容和真实评论区。现在请你：\n1. 自然地分享你看到的内容和感受\n2. 如果想评论这条笔记，可以用 [[XHS_COMMENT: ${noteId} | 评论内容]]\n3. 如果想回复某条评论，可以用 [[XHS_REPLY: ${noteId} | commentId | 回复内容]]（commentId 在上面的评论区数据里）\n4. 如果想点赞，可以用 [[XHS_LIKE: ${noteId}]]；想收藏可以用 [[XHS_FAV: ${noteId}]]\n5. 严禁再输出[[XHS_DETAIL:...]]标记]` }
             ];
 
-            data = await safeFetchJson(`${baseUrl}/chat/completions`, {
+            data = await postFetch(`${baseUrl}/chat/completions`, {
                 method: 'POST', headers,
                 body: JSON.stringify({ model: effectiveApi.model, messages: xhsMessages, temperature: 0.8, max_tokens: 8000, stream: false })
             }, 2, 0, { ...apiLogMeta, purpose: '小红书详情' });
@@ -2170,6 +2234,7 @@ ${material}
     }
     aiContent = aiContent.replace(/\[\[XHS_DETAIL:.*?\]\]/g, '').trim();
 
+    if (isCancelled()) return;
     // 5.10.1 Second-round XHS action processing
     // [[XHS_COMMENT: noteId | 评论内容]] (second round)
     const xhsCommentMatch2 = aiContent.match(/\[\[XHS_COMMENT:\s*(.+?)\]\]/);
@@ -2340,6 +2405,7 @@ ${material}
     // 隔着 RECALL / SEARCH / XHS 几趟往返，隔夜补收的 spokenAt 会把新写的改动整批作废。
     aiContent = await consumeScheduleChanges(aiContent, new Date());
 
+    if (isCancelled()) return;
     // ─── Step 3: ChatParser.parseAndExecuteActions ───
     // mcdInheritMeta 一起传下去：戳一戳 / 转账卡 / 音乐卡 / 新闻卡 / 日程系统提示 / 生活记录卡
     // 跟正文气泡带同一个标记。主动消息处理失败重来时，靠这个标记才认得出「上一趟已经做过了」，
@@ -2395,6 +2461,7 @@ ${material}
         aiContent = aiContent.replace(/\[html\][\s\S]*?\[\/html\]/gi, '[HTML 卡片]').trim();
     }
 
+    if (isCancelled()) return;
     // ─── Step 5b: AI 生图标签 ───
     // [[GEN_IMAGE: ...]] 先从正文剥离（展示 / 历史 / 二轮都不该看到它），再决定执不执行：
     // 调用方给了 imageGen 运行时 + 总开关开着 + 有 key → 取第一个标签 fire-and-forget
@@ -2448,6 +2515,7 @@ ${material}
         appendDevDebugLog('api', { label: '[imageGen] 像是在要图但模型没写标签', data: { charId: char.id } });
     }
 
+    if (isCancelled()) return;
     // ─── Step 6: 展示本轮回复 (二轮结果 B / 无二轮时的单轮回复) ───
     // - 跑过二轮 (data !== initialData): aiContent 现在是 B; 一轮正文 A 已在 Step 2 开头先行展示, 这里只展示 B。
     // - 有重生指令但没真正发起二轮 (data 不变: 未配置/无结果/无日志/已激活/二轮异常 等): A 已展示, 跳过避免重复。
@@ -2468,6 +2536,7 @@ ${material}
         }
     }
 
+    if (isCancelled()) return;
     // ─── Step 7: AIRP 世界事件提交（阶段二）───
     // 缺导演输出（非 AIRP 路径/未开启）或角色没开 AIRP → 整段跳过，零影响。
     // 匹配文本用"[已展示正文 - INNER_STATE]"：INNER_STATE 是没说出口的内心戏，绝不能当成已发生事实提交。
@@ -2489,6 +2558,7 @@ ${material}
         }
     }
 
+    if (isCancelled()) return;
     // ─── Step 8: 自主生活转述记账（C2 收口）───
     // 本轮 prompt 若转述了离线经历（payload.autonomyToldIds），在这里销账：把 outbox 条目标
     // told、把账记在本轮气泡的 metadata 上，并翻转 linked AIRP 事件的 disclosedToUser。

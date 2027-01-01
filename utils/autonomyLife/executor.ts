@@ -172,6 +172,18 @@ export function createAutonomyLifeExecutor(options: AutonomyLifeExecutorOptions)
 
     for (const charId of options.charIds()) {
       if (!charId) continue;
+      // 先做本地只读检查（总暂停 / 生效边界）再登记领取与签许可：本地已经不允许的活动
+      // 不该先向服务端领走一个动作再丢掉（动作会卡在 running 到租约过期）。
+      if (options.localPaused?.()) {
+        outcomes.push({ charId, claimed: false, result: null, note: 'local_paused' });
+        continue;
+      }
+      const boundary = await options.boundaryFor(charId).catch(() => null);
+      if (!boundary) {
+        outcomes.push({ charId, claimed: false, result: null, note: 'boundary_unavailable' });
+        continue;
+      }
+
       const claim = await options.api.claim(charId, options.installationId).catch(() => null);
       if (!claim?.ok || !claim.data.action) continue;
       const action = asActionRow(claim.data.action);
@@ -185,12 +197,6 @@ export function createAutonomyLifeExecutor(options: AutonomyLifeExecutorOptions)
       }).catch(() => null);
       if (!permitRes?.ok) {
         outcomes.push({ charId, claimed: true, result: null, note: permitRes?.code ?? 'permit_failed' });
-        continue;
-      }
-
-      const boundary = await options.boundaryFor(charId).catch(() => null);
-      if (!boundary) {
-        outcomes.push({ charId, claimed: true, result: null, note: 'boundary_unavailable' });
         continue;
       }
 

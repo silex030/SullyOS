@@ -9853,16 +9853,47 @@ var sleep = (ms) => new Promise((resolve) => {
   setTimeout(resolve, ms);
 });
 var GZIP_MAGIC = [31, 139];
+var MAX_BODY_BYTES = 8 * 1024 * 1024;
+var readCappedBytes = async (stream, maxBytes) => {
+  const reader = stream.getReader();
+  const chunks = [];
+  let total = 0;
+  for (; ; ) {
+    const { done, value } = await reader.read();
+    if (done) break;
+    if (!value) continue;
+    total += value.length;
+    if (total > maxBytes) {
+      try {
+        await reader.cancel();
+      } catch {
+      }
+      const err5 = new Error("body_too_large");
+      err5.code = "BODY_TOO_LARGE";
+      throw err5;
+    }
+    chunks.push(value);
+  }
+  const out = new Uint8Array(total);
+  let offset = 0;
+  for (const c of chunks) {
+    out.set(c, offset);
+    offset += c.length;
+  }
+  return out;
+};
 var readMaybeGzippedBody = async (request) => {
   if ((request.headers.get("content-encoding") ?? "").toLowerCase() !== "gzip") {
-    return request.text();
+    const plain = await readCappedBytes(request.body ?? new Response("").body, MAX_BODY_BYTES);
+    return new TextDecoder().decode(plain);
   }
-  const raw = new Uint8Array(await request.arrayBuffer());
+  const raw = await readCappedBytes(request.body ?? new Response("").body, MAX_BODY_BYTES);
   if (raw.length < 2 || raw[0] !== GZIP_MAGIC[0] || raw[1] !== GZIP_MAGIC[1]) {
     return new TextDecoder().decode(raw);
   }
   const stream = new Response(raw).body.pipeThrough(new DecompressionStream("gzip"));
-  return new Response(stream).text();
+  const decompressed = await readCappedBytes(stream, MAX_BODY_BYTES);
+  return new TextDecoder().decode(decompressed);
 };
 var isEncryptedEnvelope2 = (value) => {
   if (!value || typeof value !== "object" || Array.isArray(value)) return false;
@@ -9889,7 +9920,10 @@ var handleInstantChat = async (args) => {
     const parsed = JSON.parse(text);
     if (!parsed || typeof parsed !== "object" || Array.isArray(parsed)) throw new Error("not an object");
     body = parsed;
-  } catch {
+  } catch (err5) {
+    if (err5?.code === "BODY_TOO_LARGE") {
+      return fail8(413, "PAYLOAD_TOO_LARGE", "\u8BF7\u6C42\u4F53\u8D85\u8FC7\u5927\u5C0F\u4E0A\u9650\uFF08\u4E0A\u9650 8MB\uFF09");
+    }
     return fail8(400, "INVALID_JSON", "\u8BF7\u6C42\u4F53\u4E0D\u662F\u5408\u6CD5\u7684 JSON \u5BF9\u8C61");
   }
   if (!isEncryptedEnvelope2(body.statePayload)) {
@@ -17320,10 +17354,13 @@ async function locateScript(env, token, scriptName) {
     message: `\u5728\u8FD9\u679A token \u80FD\u78B0\u5230\u7684 ${accounts.length} \u4E2A\u8D26\u53F7\u91CC\u90FD\u6CA1\u627E\u5230\u540D\u4E3A ${scriptName} \u7684 Worker\u3002\u8981\u4E48 token \u7684\u6743\u9650\u6CA1\u8986\u76D6\u5230\u5B83\u6240\u5728\u7684\u8D26\u53F7\uFF0C\u8981\u4E48 Worker \u540D\u5B57\u5BF9\u4E0D\u4E0A\uFF08\u53EF\u7528 CF_SCRIPT_NAME \u6307\u5B9A\uFF09\u3002`
   };
 }
-async function fetchLatestBundle() {
+async function fetchLatestBundle(expectedSha256) {
   let res;
   try {
-    res = await fetch(BUNDLE_URL, { headers: { "User-Agent": "sullyos-amsg-self-update" } });
+    res = await fetch(BUNDLE_URL, {
+      headers: { "User-Agent": "sullyos-amsg-self-update" },
+      signal: AbortSignal.timeout(3e4)
+    });
   } catch (err5) {
     return { ok: false, message: `\u53D6\u4E0D\u5230\u6700\u65B0\u4EE3\u7801\uFF1A${err5.message}` };
   }
@@ -17335,6 +17372,15 @@ async function fetchLatestBundle() {
   }
   if (!code.includes(BUNDLE_FINGERPRINT)) {
     return { ok: false, message: "\u53D6\u56DE\u6765\u7684\u6587\u4EF6\u4E0D\u50CF amsg \u7684 worker \u4EE3\u7801\uFF0C\u6CA1\u6709\u8986\u76D6\uFF0C\u5F53\u524D\u7248\u672C\u4E0D\u52A8\u3002" };
+  }
+  if (expectedSha256) {
+    const actual = await sha256Hex(code);
+    if (actual !== expectedSha256) {
+      return {
+        ok: false,
+        message: `\u53D6\u56DE\u6765\u7684\u6587\u4EF6 SHA-256 \u4E0E AMSG_SELF_UPDATE_SHA256 \u4E0D\u5339\u914D\uFF08\u5B9E\u9645 ${actual.slice(0, 12)}\u2026\uFF09\uFF0C\u6CA1\u6709\u8986\u76D6\uFF0C\u5F53\u524D\u7248\u672C\u4E0D\u52A8\u3002`
+      };
+    }
   }
   return { ok: true, code };
 }
@@ -17374,6 +17420,12 @@ function buildDurableObjectPlan(existing) {
   };
 }
 async function handleSelfUpdate(request, env) {
+  if (String(env.AMSG_SELF_UPDATE_ENABLED ?? "").trim().toLowerCase() !== "true") {
+    return fail(
+      "SELF_UPDATE_DISABLED",
+      "\u81EA\u66F4\u65B0\u9ED8\u8BA4\u5173\u95ED\uFF1A\u7ED9\u8FD9\u4E2A Worker \u52A0 AMSG_SELF_UPDATE_ENABLED=true \u624D\u5141\u8BB8\u8986\u76D6\u7EBF\u4E0A\u4EE3\u7801\u3002"
+    );
+  }
   const serverToken = env.AMSG_SERVER_TOKEN?.trim();
   if (!serverToken) {
     return fail(
@@ -17392,6 +17444,10 @@ async function handleSelfUpdate(request, env) {
       "\u6CA1\u914D CF_API_TOKEN\uFF0C\u6CA1\u6CD5\u81EA\u5DF1\u66F4\u65B0\u3002\u53BB Cloudflare \u5EFA\u4E00\u679A\u53EA\u52FE Workers Scripts \u2192 Edit \u7684 API Token\uFF0C\u52A0\u8FDB\u8FD9\u4E2A Worker \u7684\u53D8\u91CF\u91CC\u3002"
     );
   }
+  const pinRaw = String(env.AMSG_SELF_UPDATE_SHA256 ?? "").trim().toLowerCase().replace(/^sha256:/, "");
+  if (pinRaw && !/^[0-9a-f]{64}$/.test(pinRaw)) {
+    return fail("SELF_UPDATE_PIN_INVALID", "AMSG_SELF_UPDATE_SHA256 \u5FC5\u987B\u662F 64 \u4F4D\u5341\u516D\u8FDB\u5236 SHA-256\u3002");
+  }
   const scriptName = resolveScriptName(env, request.url);
   if (!scriptName) {
     return fail(
@@ -17403,7 +17459,7 @@ async function handleSelfUpdate(request, env) {
   if (!located.ok) return fail("SCRIPT_NOT_LOCATED", located.message);
   const account = { id: located.accountId };
   const settings = { result: located.settings };
-  const bundle = await fetchLatestBundle();
+  const bundle = await fetchLatestBundle(pinRaw || void 0);
   if (!bundle.ok) return fail("BUNDLE_INVALID", bundle.message);
   const rebuilt = rebuildBindings(
     settings.result?.bindings ?? [],

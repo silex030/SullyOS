@@ -32,24 +32,110 @@ function jsonResponse(obj, { status = 200, origin } = {}) {
   });
 }
 
-// ---- /fetch-webpage 用: SSRF 防护 + body 大小上限 ----
-// 网页分享代理只抓用户粘贴的公网网页, 拒绝 loopback / 私有网段 / link-local / 内网后缀。
-function isUnsafeFetchTarget(parsed) {
-  if (parsed.protocol !== 'http:' && parsed.protocol !== 'https:') return true;
-  const host = parsed.hostname.toLowerCase().replace(/^\[|\]$/g, '');
-  if (host === 'localhost' || host.endsWith('.local') || host.endsWith('.internal')) return true;
-  if (host === '::1' || host === '0.0.0.0') return true;
-  const v4 = host.match(/^(\d{1,3})\.(\d{1,3})\.(\d{1,3})\.(\d{1,3})$/);
-  if (v4) {
-    const a = Number(v4[1]), b = Number(v4[2]);
-    if (a === 127 || a === 10 || a === 0) return true;
-    if (a === 192 && b === 168) return true;
-    if (a === 169 && b === 254) return true;
-    if (a === 172 && b >= 16 && b <= 31) return true;
-  }
-  // IPv6 唯一本地 (fc00::/7) / link-local (fe80::/10)
-  if (/^f[cd][0-9a-f]{2}:/i.test(host) || /^fe[89ab][0-9a-f]:/i.test(host)) return true;
+// ---- SSRF 防护（/fetch-webpage /expand-url /xhs/publish 等）+ body 大小上限 ----
+// 网页分享代理只抓用户粘贴的公网网页，拒绝 loopback / 私有网段 / link-local / 内网后缀。
+// hostname 已在 WHATWG URL 解析阶段小写化；这里补齐 IPv6 映射地址、未压缩 IPv6 回环/私网、
+// 尾部点 localhost. 等绕过形态。
+function parseIpv4Host(host) {
+  const m = /^(\d{1,3})\.(\d{1,3})\.(\d{1,3})\.(\d{1,3})$/.exec(host);
+  if (!m) return null;
+  const parts = m.slice(1).map(Number);
+  if (parts.some((n) => n < 0 || n > 255)) return null;
+  return parts;
+}
+
+function isBlockedIpv4Parts(parts) {
+  const a = parts[0], b = parts[1];
+  if (a === 0 || a === 10 || a === 127) return true;
+  if (a === 192 && b === 168) return true;
+  if (a === 169 && b === 254) return true;
+  if (a === 172 && b >= 16 && b <= 31) return true;
+  if (a === 100 && b >= 64 && b <= 127) return true;
   return false;
+}
+
+function parseIpv6Groups(rawHost) {
+  let h = String(rawHost || '').toLowerCase();
+  const zone = h.indexOf('%');
+  if (zone >= 0) h = h.slice(0, zone);
+  if (!h.includes(':')) return null;
+  let tailGroups = [];
+  const v4Tail = /(\d{1,3}\.\d{1,3}\.\d{1,3}\.\d{1,3})$/.exec(h);
+  if (v4Tail) {
+    const octets = parseIpv4Host(v4Tail[1]);
+    if (!octets) return null;
+    tailGroups = [(octets[0] << 8) | octets[1], (octets[2] << 8) | octets[3]];
+    h = h.slice(0, -v4Tail[1].length);
+    if (h.endsWith(':')) h = h.slice(0, -1);
+    if (h === '') h = '::';
+  }
+  const halves = h.split('::');
+  if (halves.length > 2) return null;
+  const parseSide = (side) => {
+    if (!side) return [];
+    const out = [];
+    for (const g of side.split(':')) {
+      if (!/^[0-9a-f]{1,4}$/.test(g)) return null;
+      out.push(parseInt(g, 16));
+    }
+    return out;
+  };
+  const head = parseSide(halves[0]);
+  if (!head) return null;
+  const tail = halves.length === 2 ? parseSide(halves[1]) : [];
+  if (!tail) return null;
+  let groups;
+  if (halves.length === 2) {
+    const zeros = 8 - head.length - tail.length - tailGroups.length;
+    if (zeros < 0) return null;
+    groups = [...head, ...new Array(zeros).fill(0), ...tail, ...tailGroups];
+  } else {
+    groups = [...head, ...tailGroups];
+  }
+  return groups.length === 8 ? groups : null;
+}
+
+function isUnsafePublicHost(rawHost) {
+  let host = String(rawHost || '').toLowerCase().replace(/^\[|\]$/g, '');
+  host = host.replace(/\.+$/, ''); // 尾部点（localhost. / foo.local.）
+  if (!host) return true;
+  if (host === 'localhost' || host.endsWith('.localhost') || host.endsWith('.local') || host.endsWith('.internal')) return true;
+  const v4 = parseIpv4Host(host);
+  if (v4) return isBlockedIpv4Parts(v4);
+  if (host.includes(':')) {
+    const g = parseIpv6Groups(host);
+    if (!g) return true; // 解析不了按危险处理
+    if (g.every((x) => x === 0)) return true; // ::
+    if (g.slice(0, 7).every((x) => x === 0) && g[7] === 1) return true; // ::1 / 0:0:0:0:0:0:0:1
+    if ((g[0] & 0xfe00) === 0xfc00) return true; // fc00::/7
+    if ((g[0] & 0xffc0) === 0xfe80) return true; // fe80::/10
+    const embeddedV4 = [(g[6] >> 8) & 255, g[6] & 255, (g[7] >> 8) & 255, g[7] & 255];
+    // IPv4-mapped (::ffff:a.b.c.d) / IPv4-compatible (::a.b.c.d)
+    if (g[0] === 0 && g[1] === 0 && g[2] === 0 && g[3] === 0 && g[4] === 0 && (g[5] === 0xffff || g[5] === 0)) {
+      return isBlockedIpv4Parts(embeddedV4);
+    }
+    // NAT64 (64:ff9b::/96) 内嵌 IPv4
+    if (g[0] === 0x64 && g[1] === 0xff9b && g[2] === 0 && g[3] === 0 && g[4] === 0 && g[5] === 0) {
+      return isBlockedIpv4Parts(embeddedV4);
+    }
+    return false;
+  }
+  return false;
+}
+
+function isUnsafeFetchTarget(parsed) {
+  if (!parsed || (parsed.protocol !== 'http:' && parsed.protocol !== 'https:')) return true;
+  return isUnsafePublicHost(parsed.hostname);
+}
+
+// 日志/错误里的 URL 脱敏：去掉 userinfo、query 与 hash，只留 protocol://host/path。
+function redactUrlForLog(raw) {
+  try {
+    const u = raw instanceof URL ? raw : new URL(String(raw));
+    return `${u.protocol}//${u.host}${u.pathname}`;
+  } catch {
+    return '<invalid-url>';
+  }
 }
 
 // 读 Response body, 累加到 maxBytes 就停 (防超大页面打爆 worker)。
@@ -71,6 +157,33 @@ async function readBodyCapped(res, maxBytes) {
   let offset = 0;
   for (const c of chunks) { merged.set(c.subarray(0, total - offset), offset); offset += c.length; }
   return new TextDecoder('utf-8', { fatal: false }).decode(merged);
+}
+
+// 读 Response body 为字节并强制上限（超限抛错），图片/二进制下载用。
+async function readBytesCapped(res, maxBytes) {
+  const reader = (res.body && res.body.getReader) ? res.body.getReader() : null;
+  if (!reader) {
+    const buf = new Uint8Array(await res.arrayBuffer());
+    if (buf.length > maxBytes) throw new Error('response too large');
+    return buf;
+  }
+  const chunks = [];
+  let total = 0;
+  for (;;) {
+    const { done, value } = await reader.read();
+    if (done) break;
+    if (!value) continue;
+    total += value.length;
+    if (total > maxBytes) {
+      try { await reader.cancel(); } catch (e) { /* ignore */ }
+      throw new Error('response too large');
+    }
+    chunks.push(value);
+  }
+  const merged = new Uint8Array(total);
+  let offset = 0;
+  for (const c of chunks) { merged.set(c, offset); offset += c.length; }
+  return merged;
 }
 
 // ---- Outbound redirect guard (SSRF): manual + max 1 hop, re-validate target ----
@@ -446,7 +559,7 @@ function xhsFetch(cookie, api, method = 'GET', body = null, options = {}) {
     'X-b3-traceid': crypto.randomUUID().replace(/-/g, '').slice(0, 16),
   };
 
-  const fetchOptions = { method, headers };
+  const fetchOptions = { method, headers, signal: AbortSignal.timeout(20000) };
   if (method === 'POST' || method === 'PUT') {
     headers['Content-Type'] = 'application/json;charset=UTF-8';
     if (body) fetchOptions.body = JSON.stringify(body);
@@ -593,7 +706,8 @@ async function uploadBytesToXhs(cookie, imgBytes, contentType = 'image/png') {
       'X-Cos-Security-Token': token,
       'Content-Type': contentType,
     },
-    body: imgBytes
+    body: imgBytes,
+    signal: AbortSignal.timeout(60000),
   });
 
   if (uploadRes.ok) {
@@ -608,13 +722,45 @@ async function uploadBytesToXhs(cookie, imgBytes, contentType = 'image/png') {
 }
 
 // 上传图片到 XHS (通过 image_url 下载后上传)
-async function uploadImageToXhs(cookie, imageUrl) {
+// image_url 来自调用方，必须过 SSRF 守卫 + 超时 + 类型/大小上限，不能直接 fetch。
+const XHS_IMAGE_MAX_BYTES = 10 * 1024 * 1024;
+const XHS_IMAGE_TIMEOUT_MS = 15000;
+
+async function downloadXhsImage(imageUrl) {
+  let parsed;
+  try { parsed = new URL(imageUrl); } catch { return { error: '图片 URL 不合法' }; }
+  if (isUnsafeFetchTarget(parsed)) return { error: '只允许下载公网 http(s) 图片' };
+  let guarded;
   try {
-    const imgRes = await fetch(imageUrl);
-    if (!imgRes.ok) return { error: `下载图片失败: ${imgRes.status}`, debug: { url: imageUrl } };
-    const imgBytes = new Uint8Array(await imgRes.arrayBuffer());
-    const ct = imgRes.headers.get('content-type') || 'image/jpeg';
-    return await uploadBytesToXhs(cookie, imgBytes, ct);
+    guarded = await fetchWithRedirectGuard(imageUrl, {
+      method: 'GET',
+      signal: AbortSignal.timeout(XHS_IMAGE_TIMEOUT_MS),
+    });
+  } catch (e) {
+    return { error: `图片上传异常: ${e.message}` };
+  }
+  if (guarded.blocked) return { error: '只允许下载公网 http(s) 图片' };
+  const imgRes = guarded.res;
+  if (!imgRes.ok) return { error: `下载图片失败: ${imgRes.status}` };
+  const ct = (imgRes.headers.get('content-type') || 'image/jpeg').split(';')[0].trim().toLowerCase() || 'image/jpeg';
+  if (!ct.startsWith('image/')) return { error: `图片内容类型不受支持: ${ct}` };
+  const declared = Number(imgRes.headers.get('content-length') || 0);
+  if (Number.isFinite(declared) && declared > XHS_IMAGE_MAX_BYTES) {
+    return { error: '图片过大（上限 10MB）' };
+  }
+  try {
+    const bytes = await readBytesCapped(imgRes, XHS_IMAGE_MAX_BYTES);
+    return { bytes, contentType: ct };
+  } catch (e) {
+    return { error: e && e.message === 'response too large' ? '图片过大（上限 10MB）' : `图片上传异常: ${e.message}` };
+  }
+}
+
+async function uploadImageToXhs(cookie, imageUrl) {
+  const downloaded = await downloadXhsImage(imageUrl);
+  if (!downloaded.bytes) return { error: downloaded.error || '图片下载失败' };
+  try {
+    return await uploadBytesToXhs(cookie, downloaded.bytes, downloaded.contentType);
   } catch (e) {
     return { error: `图片上传异常: ${e.message}` };
   }
@@ -805,6 +951,14 @@ function buildCacheKey(namespace, action, body, cookieBucket) {
   );
 }
 
+// Cookie 分桶哈希：只取 SHA-256 前 16 hex 进缓存 key，不落明文 cookie。
+async function cookieBucketHash(cookie) {
+  const bytes = new TextEncoder().encode(String(cookie || ''));
+  const digest = await crypto.subtle.digest('SHA-256', bytes);
+  const hex = Array.from(new Uint8Array(digest)).map((b) => b.toString(16).padStart(2, '0')).join('');
+  return hex.slice(0, 16);
+}
+
 // ========== 多上游 fetch 带失败转移 ==========
 // 从 NETEASE_UPSTREAMS 随机打乱, 依次尝试, 任何一个成功(HTTP 2xx + code!=-460)就返回。
 // 自动屏蔽被网易风控的上游 (HTTP 200 但 body 里 code=-460 / -7 = 被限流)。
@@ -825,16 +979,14 @@ async function fetchFromAnyUpstream(upstreams, upstreamPath, timeoutMs = 8000) {
   let lastText = '', lastStatus = 0;
   for (const base of order) {
     const upstreamUrl = base.replace(/\/+$/, '') + upstreamPath;
+    const ctrl = new AbortController();
+    const timer = setTimeout(() => ctrl.abort(), timeoutMs);
     try {
-      const ctrl = new AbortController();
-      const t = setTimeout(() => ctrl.abort(), timeoutMs);
       const res = await fetch(upstreamUrl, {
         method: "GET",
         headers: { "Accept": "application/json" },
         signal: ctrl.signal,
       });
-      clearTimeout(t);
-
       const text = await res.text();
       // HTTP 层挂了直接换下一个
       if (!res.ok) {
@@ -855,6 +1007,8 @@ async function fetchFromAnyUpstream(upstreams, upstreamPath, timeoutMs = 8000) {
       return { text, status: res.status, upstream: new URL(base).host, error: null, lastText: '', lastStatus: 0 };
     } catch (e) {
       errors.push(`${new URL(base).host} ${e.name === 'AbortError' ? 'timeout' : e.message}`);
+    } finally {
+      clearTimeout(timer);
     }
   }
   return { text: '', status: 502, upstream: '', error: errors.join(' | '), lastText, lastStatus };
@@ -1766,6 +1920,7 @@ const XHSLite = (() => {
     try {
       const response = await fetch(SPIDER_V3_DSL_URL, {
         method: 'GET',
+        signal: AbortSignal.timeout(15000),
         headers: {
           accept: '*/*',
           referer: WWW + '/',
@@ -1873,6 +2028,7 @@ const XHSLite = (() => {
     const response = await fetch(EDITH + api, {
       method: 'GET',
       headers: spiderV3RequestHeaders(cookieStr, strategy, signed.headers),
+      signal: AbortSignal.timeout(20000),
     });
     let raw;
     try {
@@ -1931,7 +2087,7 @@ const XHSLite = (() => {
     const xrapHeader = useXrap
       ? { 'x-rap-param': await xRapParam(`//${new URL(base).host}${requestUri}`, '') }
       : {};
-    const resp = await fetch(base + requestUri, { method: 'GET', headers: { ...baseHeaders(cookieStr, base), ...sig, ...xrapHeader, ...extraHeaders } });
+    const resp = await fetch(base + requestUri, { method: 'GET', headers: { ...baseHeaders(cookieStr, base), ...sig, ...xrapHeader, ...extraHeaders }, signal: AbortSignal.timeout(20000) });
     return readJsonResponse(resp);
   }
   async function signedPost(base, uri, payload, cookieStr, ck, extraHeaders = {}, useXrap = false) {
@@ -1939,7 +2095,7 @@ const XHSLite = (() => {
     const xrapHeader = useXrap
       ? { 'x-rap-param': await xRapParam(`//${new URL(base).host}${uri}`, payload) }
       : {};
-    const resp = await fetch(base + uri, { method: 'POST', headers: { ...baseHeaders(cookieStr, base), ...sig, ...xrapHeader, ...extraHeaders }, body: JSON.stringify(payload) });
+    const resp = await fetch(base + uri, { method: 'POST', headers: { ...baseHeaders(cookieStr, base), ...sig, ...xrapHeader, ...extraHeaders }, body: JSON.stringify(payload), signal: AbortSignal.timeout(20000) });
     return readJsonResponse(resp);
   }
 
@@ -2355,7 +2511,7 @@ const XHSLite = (() => {
     for (const c of candidates) {
       try {
         const sig = signHeaders('GET', c.path, ck, { params });
-        const resp = await fetch(c.host + c.path + '?' + buildSignedQuery(params), { method: 'GET', headers: { ...baseHeaders(cookieStr), ...sig, origin: c.origin, referer: c.referer } });
+        const resp = await fetch(c.host + c.path + '?' + buildSignedQuery(params), { method: 'GET', headers: { ...baseHeaders(cookieStr), ...sig, origin: c.origin, referer: c.referer }, signal: AbortSignal.timeout(15000) });
         const j = await resp.json().catch(() => ({}));
         const permit = j?.data?.uploadTempPermits?.[0];
         if (permit) return { permit, xt: sig['x-t'] };
@@ -2365,10 +2521,10 @@ const XHSLite = (() => {
     throw new Error('获取上传凭证失败（已试多种接口）: ' + lastErr);
   }
   async function uploadImageFromUrl(cookieStr, ck, imgUrl) {
-    const imgResp = await fetch(imgUrl);
-    if (!imgResp.ok) throw new Error(`图片下载失败 ${imgResp.status}: ${imgUrl}`);
-    const buf = new Uint8Array(await imgResp.arrayBuffer());
-    const mime = imgResp.headers.get('content-type') || 'image/png';
+    const downloaded = await downloadXhsImage(imgUrl);
+    if (!downloaded.bytes) throw new Error(downloaded.error || '图片下载失败');
+    const buf = downloaded.bytes;
+    const mime = downloaded.contentType;
     const { width, height } = imageSize(buf) || { width: 1080, height: 1080 };
     const { permit, xt } = await getUploadPermit(cookieStr, ck);
     const fileIds = permit.fileIds[0].split('/').pop();
@@ -2381,6 +2537,7 @@ const XHSLite = (() => {
       method: 'PUT',
       headers: { accept: '*/*', authorization: `q-sign-algorithm=sha1&q-ak=null&q-sign-time=${message}&q-key-time=${message}&q-header-list=content-length;host&q-url-param-list=&q-signature=${signature}`, origin: CREATOR, referer: CREATOR + '/', 'user-agent': UA, 'x-cos-security-token': permit.token, cookie: cookieStr },
       body: buf,
+      signal: AbortSignal.timeout(30000),
     });
     if (!putResp.ok) throw new Error(`图片上传失败 ${putResp.status}`);
     return { fileIds, width, height, file_size: buf.length, mime_type: mime };
@@ -2487,6 +2644,7 @@ const XHSLite = (() => {
 // 供 Node 验证用（Worker 运行时忽略多余的具名导出）。见 worker/xhs-lite/test/verify.mjs
 export const __xhsLiteTest = XHSLite.__test;
 export const __kugouProxyTest = { buildKugouUpstream, KUGOU_ACTION_ALLOWED, KUGOU_CACHE_TTL };
+export const __ssrfTest = { isUnsafeFetchTarget, isUnsafePublicHost, redactUrlForLog, readBytesCapped, cookieBucketHash, buildCacheKey, downloadXhsImage };
 
 export default {
   async fetch(request, env, ctx) {
@@ -2625,7 +2783,7 @@ export default {
         }
         const upstream = upstreamGuard.res;
         const finalUpstreamUrl = upstreamGuard.finalUrl;
-        console.log('webdav', webdavMethod, targetUrl, '→', finalUpstreamUrl, upstream.status);
+        console.log('webdav', webdavMethod, redactUrlForLog(targetUrl), '→', redactUrlForLog(finalUpstreamUrl), upstream.status);
         const respHeaders = new Headers(corsHeaders(origin));
         const rct = upstream.headers.get('Content-Type');
         if (rct) respHeaders.set('Content-Type', rct);
@@ -2651,7 +2809,6 @@ export default {
       } catch (e) {
         return jsonResponse({
           error: `Proxy error: ${String(e && e.message || e)}`,
-          stack: String(e && e.stack || '').slice(0, 400),
         }, { status: 502, origin });
       }
     }
@@ -2783,7 +2940,7 @@ export default {
           return jsonResponse({ error: '只允许展开公网 http(s) 链接' }, { status: 400, origin });
         }
         const finalUrl = guarded.finalUrl || guarded.res.url || target.toString();
-        console.log('expand-url', target.toString(), '→', finalUrl);
+        console.log('expand-url', redactUrlForLog(target), '→', redactUrlForLog(finalUrl));
         return jsonResponse({ success: true, data: { finalUrl } }, { origin });
       } catch (e) {
         const aborted = e && e.name === 'AbortError';
@@ -2986,7 +3143,7 @@ export default {
             const d = jj && jj.data;
             const content = (d && typeof d.content === 'string') ? d.content.trim() : '';
             if (content) {
-              console.log('fetch-webpage[jina]', target.toString(), '→', content.length, 'chars');
+              console.log('fetch-webpage[jina]', redactUrlForLog(target), '→', content.length, 'chars');
               return jsonResponse({ success: true, data: { mode: 'reader', title: (d.title || '').trim(), content, finalUrl: d.url || target.toString() } }, { origin });
             }
           }
@@ -3021,7 +3178,7 @@ export default {
           return jsonResponse({ error: `不支持的内容类型: ${ct}` }, { status: 415, origin });
         }
         const html = await readBodyCapped(upstream, 2 * 1024 * 1024);
-        console.log('fetch-webpage[raw]', target.toString(), '→', upstream.status, html.length, 'chars');
+        console.log('fetch-webpage[raw]', redactUrlForLog(target), '→', upstream.status, html.length, 'chars');
         return jsonResponse({ success: true, data: { mode: 'raw', html, finalUrl: rawFinalUrl, contentType: ct } }, { origin });
       } catch (e) {
         const aborted = e && e.name === 'AbortError';
@@ -3122,7 +3279,7 @@ export default {
           // 备份包上传可能很慢，给足 120s；无限 hanging 会占住 isolate。
           signal: AbortSignal.timeout(120000),
         });
-        console.log('github', ghMethod, targetUrl, '→', ghUpstream.status);
+        console.log('github', ghMethod, redactUrlForLog(targetUrl), '→', ghUpstream.status);
         const ghRespHeaders = new Headers(corsHeaders(origin));
         const ghForwardedResponseHeaders = [
           'Content-Type', 'Content-Length', 'Content-Range', 'Retry-After',
@@ -3141,7 +3298,6 @@ export default {
       } catch (e) {
         return jsonResponse({
           error: `Proxy error: ${String(e && e.message || e)}`,
-          stack: String(e && e.stack || '').slice(0, 400),
         }, { status: 502, origin });
       }
     }
@@ -3252,7 +3408,8 @@ export default {
           body: JSON.stringify({
             app_id: body.app_id,
             app_secret: body.app_secret
-          })
+          }),
+          signal: AbortSignal.timeout(15000),
         });
         const text = await fsRes.text();
         return new Response(text, {
@@ -3285,7 +3442,7 @@ export default {
       if (rest === 'tables' && request.method === 'GET') {
         const fsRes = await fetch(
           `${FEISHU_BASE}/bitable/v1/apps/${appToken}/tables`,
-          { headers: feishuHeaders }
+          { headers: feishuHeaders, signal: AbortSignal.timeout(15000) }
         );
         const text = await fsRes.text();
         return new Response(text, {
@@ -3309,7 +3466,8 @@ export default {
           {
             method: 'POST',
             headers: feishuHeaders,
-            body: JSON.stringify(body)
+            body: JSON.stringify(body),
+            signal: AbortSignal.timeout(15000),
           }
         );
         const text = await fsRes.text();
@@ -3327,7 +3485,8 @@ export default {
           {
             method: 'POST',
             headers: feishuHeaders,
-            body: JSON.stringify(body)
+            body: JSON.stringify(body),
+            signal: AbortSignal.timeout(15000),
           }
         );
         const text = await fsRes.text();
@@ -3342,7 +3501,7 @@ export default {
         const recordId = tableRest.replace('records/', '');
         const fsRes = await fetch(
           `${FEISHU_BASE}/bitable/v1/apps/${appToken}/tables/${tableId}/records/${recordId}`,
-          { headers: feishuHeaders }
+          { headers: feishuHeaders, signal: AbortSignal.timeout(15000) }
         );
         const text = await fsRes.text();
         return new Response(text, {
@@ -3487,6 +3646,7 @@ export default {
           // Fallback: try HTML scraping
           try {
             const htmlRes = await fetch(`https://www.xiaohongshu.com/explore/${noteId}`, {
+              signal: AbortSignal.timeout(15000),
               headers: {
                 'User-Agent': 'Mozilla/5.0 (Windows NT 10.0; Win64; x64) AppleWebKit/537.36 (KHTML, like Gecko) Chrome/120.0.0.0 Safari/537.36',
                 'Cookie': cookie,
@@ -3596,6 +3756,7 @@ export default {
           // ---------- 策略 2: HTML 页面抓取（绕过签名校验） ----------
           const searchUrl = 'https://www.xiaohongshu.com/search_result?keyword=' + encodeURIComponent(keyword) + '&source=web_search_result_note';
           const htmlRes = await fetch(searchUrl, {
+            signal: AbortSignal.timeout(15000),
             headers: {
               'User-Agent': 'Mozilla/5.0 (Windows NT 10.0; Win64; x64) AppleWebKit/537.36 (KHTML, like Gecko) Chrome/131.0.0.0 Safari/537.36',
               'Cookie': cookie,
@@ -3725,6 +3886,7 @@ export default {
         try {
           // 策略: GET explore 页面，解析 __INITIAL_STATE__ 里的笔记
           const exploreRes = await fetch('https://www.xiaohongshu.com/explore', {
+            signal: AbortSignal.timeout(15000),
             headers: {
               'User-Agent': 'Mozilla/5.0 (Windows NT 10.0; Win64; x64) AppleWebKit/537.36 (KHTML, like Gecko) Chrome/131.0.0.0 Safari/537.36',
               'Cookie': cookie,
@@ -4084,12 +4246,17 @@ export default {
           return jsonResponse({ error: 'Host not allowed' }, { status: 400, origin });
         }
         try {
-          const upstream = await fetch(targetUrl, {
+          const guarded = await fetchWithRedirectGuard(targetUrl, {
             headers: {
               'User-Agent': 'Mozilla/5.0 sully-replicate-proxy',
               'Accept': '*/*',
             },
-          });
+            signal: AbortSignal.timeout(120000),
+          }, (next) => (next.protocol !== 'https:' || !allowed(next.hostname) ? 'Host not allowed' : null));
+          if (guarded.blocked) {
+            return jsonResponse({ error: 'Host not allowed' }, { status: 400, origin });
+          }
+          const upstream = guarded.res;
           const respHeaders = new Headers(corsHeaders(origin));
           const ct = upstream.headers.get('Content-Type');
           if (ct) respHeaders.set('Content-Type', ct);
@@ -4120,7 +4287,7 @@ export default {
           'Accept': 'application/json',
           'User-Agent': 'sully-replicate-proxy',
         };
-        const init = { method: request.method, headers: forwardHeaders };
+        const init = { method: request.method, headers: forwardHeaders, signal: AbortSignal.timeout(60000) };
         if (request.method === 'POST' || request.method === 'PUT' || request.method === 'PATCH') {
           init.body = await request.text();
         }
@@ -4165,7 +4332,7 @@ export default {
           'Accept': request.headers.get('Accept') || 'application/json',
           'User-Agent': 'sully-latent-proxy',
         };
-        const init = { method: request.method, headers: forwardHeaders };
+        const init = { method: request.method, headers: forwardHeaders, signal: AbortSignal.timeout(60000) };
         if (request.method === 'POST') {
           init.body = await request.text();
         }
@@ -4239,6 +4406,7 @@ export default {
           method: 'POST',
           headers: { 'Content-Type': 'application/json', 'Authorization': `Bearer ${apiKey}` },
           body: JSON.stringify(t2aBody),
+          signal: AbortSignal.timeout(60000),
         });
         if (!t2aRes.ok) {
           return jsonResponse({ error: `T2A 合成失败（HTTP ${t2aRes.status}）` }, { status: 502, origin });
@@ -4260,7 +4428,7 @@ export default {
           if (!parsedAudio || isUnsafeFetchTarget(parsedAudio)) {
             return jsonResponse({ error: '音频下载地址不合法' }, { status: 400, origin });
           }
-          const guarded = await fetchWithRedirectGuard(audioUrl, { method: 'GET' }, (next) => (next.protocol !== 'https:' ? 'redirect target must stay HTTPS' : null));
+          const guarded = await fetchWithRedirectGuard(audioUrl, { method: 'GET', signal: AbortSignal.timeout(60000) }, (next) => (next.protocol !== 'https:' ? 'redirect target must stay HTTPS' : null));
           if (guarded.blocked) {
             return jsonResponse({ error: '音频下载地址不合法' }, { status: 400, origin });
           }
@@ -4289,6 +4457,7 @@ export default {
           method: 'POST',
           headers: { 'Authorization': `Bearer ${apiKey}` },
           body: form,
+          signal: AbortSignal.timeout(60000),
         });
         if (!uploadRes.ok) {
           return jsonResponse({ error: `上传失败（HTTP ${uploadRes.status}）` }, { status: 502, origin });
@@ -4304,6 +4473,7 @@ export default {
         const cloneRes = await fetch(miniUrls.clone, {
           method: 'POST',
           headers: { 'Content-Type': 'application/json', 'Authorization': `Bearer ${apiKey}` },
+          signal: AbortSignal.timeout(60000),
           body: JSON.stringify({
             file_id: fileId,
             voice_id: voiceId,
@@ -4350,6 +4520,7 @@ export default {
             'model': model,
           },
           body: await request.text(),
+          signal: AbortSignal.timeout(60000),
         });
         const respHeaders = new Headers(corsHeaders(origin));
         respHeaders.set('Content-Type', upstream.headers.get('Content-Type') || 'audio/mpeg');
@@ -4389,6 +4560,7 @@ export default {
             'Accept': 'audio/mpeg',
           },
           body: await request.text(),
+          signal: AbortSignal.timeout(60000),
         });
         const respHeaders = new Headers(corsHeaders(origin));
         respHeaders.set('Content-Type', upstream.headers.get('Content-Type') || 'audio/mpeg');
@@ -4424,6 +4596,7 @@ export default {
           method: 'POST',
           headers: fwdHeaders,
           body: await request.text(),
+          signal: AbortSignal.timeout(30000),
         });
         const text = await upstream.text();
         const respHeaders = new Headers(corsHeaders(origin));
@@ -4464,6 +4637,7 @@ export default {
           method: 'POST',
           headers: fwdHeaders,
           body: await request.text(),
+          signal: AbortSignal.timeout(30000),
         });
         const text = await upstream.text();
         const respHeaders = new Headers(corsHeaders(origin));
@@ -4508,8 +4682,9 @@ export default {
 
       // ── 边缘缓存: 对公共数据(歌词/搜索/song/url 等) 命中直接返回 ──
       const ttl = NETEASE_CACHE_TTL[action] || 0;
-      // song/url 受 VIP cookie 影响 → 用 has-cookie 分桶; 其余公共接口 cookie 不影响结果
-      const cookieBucket = (action === 'song/url' && cookie) ? 'vip' : 'anon';
+      // buildNeteaseUpstream 会把 cookie 原样带给上游（VIP/账号态影响结果）→
+      // 按 cookie 哈希分桶：不同账号不共用缓存，也不把明文 cookie 写进 key。
+      const cookieBucket = cookie ? `c-${await cookieBucketHash(cookie)}` : 'anon';
       const cacheKey = ttl > 0 ? buildCacheKey('netease', action, body, cookieBucket) : null;
       if (cacheKey) {
         const cached = await caches.default.match(cacheKey);
@@ -4597,9 +4772,9 @@ export default {
         }, { status: 404, origin });
       }
 
-      // ── 边缘缓存: 公共数据命中直接返回; 带 cookie 的请求分 user 桶 ──
+      // ── 边缘缓存: 公共数据命中直接返回; 带 cookie 的按 cookie 哈希分桶 ──
       const kgTtl = KUGOU_CACHE_TTL[action] || 0;
-      const kgBucket = kugouCookie ? 'user' : 'anon';
+      const kgBucket = kugouCookie ? `c-${await cookieBucketHash(kugouCookie)}` : 'anon';
       const kgCacheKey = kgTtl > 0 ? buildCacheKey('kugou', action, body, kgBucket) : null;
       if (kgCacheKey) {
         const cached = await caches.default.match(kgCacheKey);
@@ -4697,7 +4872,8 @@ export default {
 
     try {
       const braveRes = await fetch(braveUrl.toString(), {
-        headers: { "Accept": "application/json", "X-Subscription-Token": userKey }
+        headers: { "Accept": "application/json", "X-Subscription-Token": userKey },
+        signal: AbortSignal.timeout(15000),
       });
       const text = await braveRes.text();
       return new Response(text, {

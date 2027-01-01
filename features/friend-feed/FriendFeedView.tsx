@@ -72,6 +72,7 @@ export function FriendFeedView(props: FriendFeedViewProps) {
     const [localError, setLocalError] = React.useState<string | null>(null);
     const [previewUrls, setPreviewUrls] = React.useState<string[]>([]);
     const importRef = React.useRef<HTMLInputElement>(null);
+    const commentSubmittingRef = React.useRef<Set<string>>(new Set());
     const error = props.error ?? localError;
 
     React.useEffect(() => {
@@ -103,17 +104,21 @@ export function FriendFeedView(props: FriendFeedViewProps) {
     };
 
     const submitComment = async (postId: string) => {
+        if (commentSubmittingRef.current.has(postId)) return;
         const text = (commentDrafts[postId] ?? '').trim();
         if (!text) return;
         if (props.readOnly) {
             setLocalError('只读模式：当前环境没有跨文档写保护，写入已禁用以保护旧数据');
             return;
         }
+        commentSubmittingRef.current.add(postId);
         try {
             await props.onAddComment(postId, text);
             setCommentDrafts((d) => ({ ...d, [postId]: '' }));
         } catch (e) {
             setLocalError(e instanceof Error ? e.message : String(e));
+        } finally {
+            commentSubmittingRef.current.delete(postId);
         }
     };
 
@@ -376,7 +381,13 @@ export function FriendFeedView(props: FriendFeedViewProps) {
                                     placeholder={`以${current?.name ?? ''}的身份评论…`}
                                     className="min-w-0 flex-1 rounded-xl border border-white/60 bg-white/70 px-3 py-1.5 text-sm text-slate-800 placeholder:text-slate-400"
                                     onKeyDown={(e) => {
-                                        if (e.key === 'Enter') submitComment(p.id);
+                                        if (
+                                            e.key === 'Enter' &&
+                                            !e.nativeEvent.isComposing &&
+                                            !commentSubmittingRef.current.has(p.id)
+                                        ) {
+                                            void submitComment(p.id);
+                                        }
                                     }}
                                 />
                                 <button

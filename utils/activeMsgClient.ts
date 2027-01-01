@@ -1474,6 +1474,36 @@ export const maybeGzipRequestBody = async (
 };
 
 /**
+ * 给请求套默认超时，同时兼容调用方自己传的 signal（任一触发即中止）。
+ * 超时抛 name=TimeoutError 的错误，能被 describeAmsgFetchFailure 归到「超时」。
+ */
+export const ACTIVE_MSG_REQUEST_TIMEOUT_MS = 30_000;
+
+export const withTimeoutSignal = (
+  signal: AbortSignal | null | undefined,
+  timeoutMs = ACTIVE_MSG_REQUEST_TIMEOUT_MS,
+): { signal: AbortSignal; cleanup: () => void } => {
+  const controller = new AbortController();
+  const onAbort = () => controller.abort((signal as AbortSignal).reason);
+  if (signal) {
+    if (signal.aborted) controller.abort(signal.reason);
+    else signal.addEventListener('abort', onAbort, { once: true });
+  }
+  const timer = setTimeout(() => {
+    const err = new Error('请求超时');
+    err.name = 'TimeoutError';
+    controller.abort(err);
+  }, timeoutMs);
+  return {
+    signal: controller.signal,
+    cleanup: () => {
+      clearTimeout(timer);
+      if (signal) signal.removeEventListener('abort', onAbort);
+    },
+  };
+};
+
+/**
  * 带鉴权头请求 worker，同时把 HTTP 状态一起交出来。
  * 状态只有「连接」那条路用得上（401/404/其它要引导用户去改的地方不同），
  * 其余调用方走下面那层薄壳，签名跟以前一样只拿 body。
@@ -1491,16 +1521,21 @@ const fetchWithAuthRaw = async (
   const { body, gzipped } = await maybeGzipRequestBody(init.body);
   if (gzipped) headers.set('Content-Encoding', 'gzip');
 
+  // 所有状态上传/排程/取消/订阅都走这里：默认 30s 超时，调用方自带 signal 也能合并。
+  const { signal, cleanup } = withTimeoutSignal(init.signal);
   try {
     const response = await fetch(`${normalizeWorkerBase(config.workerUrl)}/${path}`, {
       ...init,
       headers,
       body,
+      signal,
     });
 
     return { status: response.status, body: await safeResponseJson(response) };
   } catch (error) {
     throw normalizeActiveMsgApiError(error, phase, config.workerUrl);
+  } finally {
+    cleanup();
   }
 };
 

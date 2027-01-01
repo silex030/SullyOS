@@ -1627,10 +1627,15 @@ async function llmModelsProxy(req, env, url) {
   if (carried) headers['authorization'] = carried;
   let res;
   try {
-    res = await fetch(raw, { method: 'GET', headers, signal: AbortSignal.timeout(15000) });
+    res = await fetchWithRedirectValidation(
+      raw,
+      { method: 'GET', headers, signal: AbortSignal.timeout(15000) },
+      isRelayablePublicTarget,
+    );
   } catch (err) {
     return json({ error: 'upstream_unreachable', detail: String(err.message || err) }, 502);
   }
+  if (!res) return json({ error: 'upstream_redirect_blocked', hint: '上游重定向到了不允许的地址' }, 502);
   const text = await res.text();
   if (text.length > 262144) return json({ error: 'response_too_large', hint: '上游 /models 响应超过 256KB' }, 502);
   return new Response(text, {
@@ -1717,28 +1722,138 @@ function resolveMcpRelayTarget(rawTarget, env) {
 }
 
 // 通用中转的 SSRF 守卫：只放行公网 http(s)。本机/回环/私网/链路本地/
-// 内网后缀一律拒绝（与中心 worker 的 isUnsafeFetchTarget 同口径）。
+// 内网后缀一律拒绝（与中心 worker 的 isUnsafeFetchTarget 同口径），
+// 同时覆盖 IPv4 映射 IPv6、未压缩 IPv6 回环/私网、尾部点等绕过形态。
+function parseIpv4Host(host) {
+  const m = /^(\d{1,3})\.(\d{1,3})\.(\d{1,3})\.(\d{1,3})$/.exec(host);
+  if (!m) return null;
+  const parts = m.slice(1).map(Number);
+  if (parts.some((n) => n < 0 || n > 255)) return null;
+  return parts;
+}
+
+function isBlockedIpv4Parts(parts) {
+  const a = parts[0], b = parts[1];
+  if (a === 0 || a === 10 || a === 127) return true;
+  if (a === 192 && b === 168) return true;
+  if (a === 169 && b === 254) return true;
+  if (a === 172 && b >= 16 && b <= 31) return true;
+  if (a === 100 && b >= 64 && b <= 127) return true;
+  return false;
+}
+
+function parseIpv6Groups(rawHost) {
+  let h = String(rawHost || '').toLowerCase();
+  const zone = h.indexOf('%');
+  if (zone >= 0) h = h.slice(0, zone);
+  if (!h.includes(':')) return null;
+  let tailGroups = [];
+  const v4Tail = /(\d{1,3}\.\d{1,3}\.\d{1,3}\.\d{1,3})$/.exec(h);
+  if (v4Tail) {
+    const octets = parseIpv4Host(v4Tail[1]);
+    if (!octets) return null;
+    tailGroups = [(octets[0] << 8) | octets[1], (octets[2] << 8) | octets[3]];
+    h = h.slice(0, -v4Tail[1].length);
+    if (h.endsWith(':')) h = h.slice(0, -1);
+    if (h === '') h = '::';
+  }
+  const halves = h.split('::');
+  if (halves.length > 2) return null;
+  const parseSide = (side) => {
+    if (!side) return [];
+    const out = [];
+    for (const g of side.split(':')) {
+      if (!/^[0-9a-f]{1,4}$/.test(g)) return null;
+      out.push(parseInt(g, 16));
+    }
+    return out;
+  };
+  const head = parseSide(halves[0]);
+  if (!head) return null;
+  const tail = halves.length === 2 ? parseSide(halves[1]) : [];
+  if (!tail) return null;
+  let groups;
+  if (halves.length === 2) {
+    const zeros = 8 - head.length - tail.length - tailGroups.length;
+    if (zeros < 0) return null;
+    groups = [...head, ...new Array(zeros).fill(0), ...tail, ...tailGroups];
+  } else {
+    groups = [...head, ...tailGroups];
+  }
+  return groups.length === 8 ? groups : null;
+}
+
+function isUnsafePublicHost(rawHost) {
+  let host = String(rawHost || '').toLowerCase().replace(/^\[|\]$/g, '');
+  host = host.replace(/\.+$/, '');
+  if (!host) return true;
+  if (host === 'localhost' || host.endsWith('.localhost') || host.endsWith('.local') || host.endsWith('.internal')) return true;
+  const v4 = parseIpv4Host(host);
+  if (v4) return isBlockedIpv4Parts(v4);
+  if (host.includes(':')) {
+    const g = parseIpv6Groups(host);
+    if (!g) return true;
+    if (g.every((x) => x === 0)) return true;
+    if (g.slice(0, 7).every((x) => x === 0) && g[7] === 1) return true;
+    if ((g[0] & 0xfe00) === 0xfc00) return true;
+    if ((g[0] & 0xffc0) === 0xfe80) return true;
+    const embeddedV4 = [(g[6] >> 8) & 255, g[6] & 255, (g[7] >> 8) & 255, g[7] & 255];
+    if (g[0] === 0 && g[1] === 0 && g[2] === 0 && g[3] === 0 && g[4] === 0 && (g[5] === 0xffff || g[5] === 0)) {
+      return isBlockedIpv4Parts(embeddedV4);
+    }
+    if (g[0] === 0x64 && g[1] === 0xff9b && g[2] === 0 && g[3] === 0 && g[4] === 0 && g[5] === 0) {
+      return isBlockedIpv4Parts(embeddedV4);
+    }
+    return false;
+  }
+  return false;
+}
+
 function isRelayablePublicTarget(raw) {
   let u;
   try { u = new URL(raw); } catch { return false; }
   if (u.protocol !== 'http:' && u.protocol !== 'https:') return false;
-  const host = u.hostname.toLowerCase().replace(/^\[|\]$/g, '');
-  if (!host) return false;
-  if (host === 'localhost' || host === '::1' || host === '0.0.0.0') return false;
-  if (host.endsWith('.localhost') || host.endsWith('.local') || host.endsWith('.internal')) return false;
-  const v4 = host.match(/^(\d{1,3})\.(\d{1,3})\.(\d{1,3})\.(\d{1,3})$/);
-  if (v4) {
-    const parts = v4.slice(1).map(Number);
-    if (parts.some((n) => n < 0 || n > 255)) return false;
-    const a = parts[0], b = parts[1];
-    if (a === 127 || a === 10 || a === 0) return false;
-    if (a === 192 && b === 168) return false;
-    if (a === 169 && b === 254) return false;
-    if (a === 172 && b >= 16 && b <= 31) return false;
-    if (a === 100 && b >= 64 && b <= 127) return false;
+  return !isUnsafePublicHost(u.hostname);
+}
+
+const RELAY_REDIRECT_STATUS = new Set([301, 302, 303, 307, 308]);
+
+// 中转默认 fetch 会跟随重定向（可被公网跳回转内网）。改为手动逐跳校验 Location：
+// 每跳目标都过 isAllowedTarget，最多 maxRedirects 跳；越界直接返回 null。
+async function fetchWithRedirectValidation(urlStr, init, isAllowedTarget, maxRedirects = 2) {
+  let currentUrl = urlStr;
+  let currentInit = { ...init };
+  for (let hop = 0; hop <= maxRedirects; hop++) {
+    const res = await fetch(currentUrl, { ...currentInit, redirect: 'manual' });
+    const loc = res.headers.get('location');
+    if (!RELAY_REDIRECT_STATUS.has(res.status) || !loc) return res;
+    if (hop === maxRedirects) {
+      try { await res.body?.cancel?.(); } catch { /* ignore */ }
+      return null;
+    }
+    let nextUrl;
+    try { nextUrl = new URL(loc, currentUrl).toString(); } catch { return null; }
+    if (!isAllowedTarget(nextUrl)) {
+      try { await res.body?.cancel?.(); } catch { /* ignore */ }
+      return null;
+    }
+    if (res.status === 303 || ((res.status === 301 || res.status === 302) && currentInit.method && currentInit.method !== 'GET' && currentInit.method !== 'HEAD')) {
+      currentInit = { ...currentInit, method: 'GET', body: undefined };
+    }
+    try { await res.body?.cancel?.(); } catch { /* ignore */ }
+    currentUrl = nextUrl;
   }
-  if (/^f[cd][0-9a-f]{2}:/i.test(host) || /^fe[89ab][0-9a-f]:/i.test(host)) return false;
-  return true;
+  return null;
+}
+
+function isAllowedMcpRelayTarget(nextUrl) {
+  let u;
+  try { u = new URL(nextUrl); } catch { return false; }
+  if (u.protocol !== 'http:' && u.protocol !== 'https:') return false;
+  if (u.hostname === '127.0.0.1' || u.hostname === 'localhost') {
+    return MCP_RELAY_MAP.some((m) => String(m.port) === u.port);
+  }
+  return isRelayablePublicTarget(nextUrl);
 }
 
 async function mcpRelayProxy(req, env, url) {
@@ -1761,14 +1876,15 @@ async function mcpRelayProxy(req, env, url) {
   }
   let res;
   try {
-    res = await fetch(resolved.url, {
+    res = await fetchWithRedirectValidation(resolved.url, {
       method: req.method,
       headers,
       body: ['GET', 'HEAD'].includes(req.method) ? undefined : await req.arrayBuffer(),
-    });
+    }, isAllowedMcpRelayTarget);
   } catch (err) {
     return json({ error: 'MCP 服务不可达: ' + err.message }, 502);
   }
+  if (!res) return json({ error: 'mcp_redirect_blocked', hint: '上游重定向到了不允许的地址' }, 502);
   const out = new Headers(res.headers);
   out.set('access-control-allow-origin', '*');
   out.set('access-control-expose-headers', 'Mcp-Session-Id');

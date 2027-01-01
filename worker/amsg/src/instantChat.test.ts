@@ -237,6 +237,18 @@ describe('POST /instant-chat — gzip 上行', () => {
     const { upstream } = makeUpstream();
     expect((await run({ request: post(validBody()), upstream })).status).toBe(202);
   });
+
+  it('解压后超过 8MB → 413 PAYLOAD_TOO_LARGE，且一次都不转发', async () => {
+    const { upstream, calls } = makeUpstream();
+    const huge = JSON.stringify({ ...validBody(), pad: 'x'.repeat(9 * 1024 * 1024) });
+    const response = await run({
+      request: postRaw(await gzip(huge), { 'Content-Encoding': 'gzip' }),
+      upstream,
+    });
+    expect(response.status).toBe(413);
+    expect(((await response.json()) as any).error.code).toBe('PAYLOAD_TOO_LARGE');
+    expect(calls).toHaveLength(0);
+  });
 });
 
 describe('POST /instant-chat — 严格顺序与失败传播', () => {

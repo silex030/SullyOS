@@ -23,6 +23,7 @@ export function assertCorsContract(
       );
     };
 
+    // 这条会 import 全部 worker 模块，单跑也要 4s+，并发时会被默认 5s 超时误杀。
     it('echoes arbitrary custom request headers', async () => {
       const res = await run({
         'Access-Control-Request-Method': 'POST',
@@ -37,7 +38,7 @@ export function assertCorsContract(
       expect(acao === '*' || acao === 'https://sully.test').toBe(true);
       expect(res.headers.get('Access-Control-Max-Age')).toBeTruthy();
       if (opts.expose) expect(res.headers.get('Access-Control-Expose-Headers') || '').toContain(opts.expose);
-    });
+    }, 20000);
 
     it('echoes arbitrary method and drops malformed ones', async () => {
       const ok = await run({ 'Access-Control-Request-Method': 'PROPFIND' });

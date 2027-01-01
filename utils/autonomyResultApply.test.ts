@@ -8,6 +8,7 @@
 import { describe, it, expect, beforeEach, vi } from 'vitest';
 import { DB, openDB } from './db';
 import { applyAutonomyResult } from './autonomyResultApply';
+import { getLocalDateKey } from './localDate';
 import { listAirpEventsByChar, markEventsDisclosed, saveAirpEvents } from './airp/eventStore';
 import { loadAirpWorld, materializeCommittedEvents } from './airp/worldStore';
 import { knownBackupStoreFieldMap } from './backupCoverage';
@@ -95,6 +96,7 @@ describe('applyAutonomyResult — 完整一轮', () => {
     expect(diary.charPage?.text).toBe('查了半天，蝴蝶会找树缝越冬。');
     expect(diary.userPage.text).toBe('');
     expect(diary.isArchived).toBe(false);
+    expect(diary.date).toBe(getLocalDateKey(new Date(diary.timestamp)));
 
     // 事件：未被改道 → 落库即 disclosed=true；authority runtime_state
     const events = await listAirpEventsByChar('c1');

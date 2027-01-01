@@ -285,3 +285,60 @@ describe('shareTextStyle / shareSurfaceStyle（七字段落到真实正文）', 
     expect(String(css.border)).not.toContain('!important');
   });
 });
+
+describe('deriveCollaborationReadingStyle 派生结果符合分享包契约', () => {
+  it('sully 定制圆角越界/颜色非法被规范化，导出样式可回读', () => {
+    const clamped = deriveCollaborationReadingStyle('sully', {
+      textColor: '#123456',
+      backgroundColor: '#abcdef',
+      borderRadius: 36,
+      opacity: 0.5,
+    });
+    expect(clamped.borderRadiusPx).toBe(24);
+    expect(coerceStoredReadingStyle(clamped, 'collaboration')).toEqual(clamped);
+
+    expect(deriveCollaborationReadingStyle('sully', { borderRadius: -8 }).borderRadiusPx).toBe(0);
+
+    const bad = deriveCollaborationReadingStyle('sully', {
+      textColor: 'red',
+      backgroundColor: 'linear-gradient(red, blue)',
+      borderRadius: Number.NaN,
+    });
+    expect(bad.foreground).toBe('#1e293b');
+    expect(bad.background).toBe('#ffffff');
+    expect(bad.borderRadiusPx).toBe(20);
+    expect(coerceStoredReadingStyle(bad, 'collaboration')).toEqual(bad);
+  });
+
+  it('合法 rgb/hsl/短 hex 颜色保留，非有限透明度不产生非法 rgba', () => {
+    expect(
+      deriveCollaborationReadingStyle('sully', { textColor: 'rgb(1, 2, 3)' }).foreground,
+    ).toBe('rgb(1, 2, 3)');
+    expect(
+      deriveCollaborationReadingStyle('sully', { backgroundColor: 'hsl(120, 50%, 50%)' }).background,
+    ).toBe('hsl(120, 50%, 50%)');
+    expect(
+      deriveCollaborationReadingStyle('sully', { backgroundColor: '#fff', opacity: 0.5 }).background,
+    ).toBe('#fff');
+    const nanOpacity = deriveCollaborationReadingStyle('sully', {
+      backgroundColor: '#ff0000',
+      opacity: Number.NaN,
+    });
+    expect(nanOpacity.background).toBe('rgba(255, 0, 0, 1)');
+    expect(coerceStoredReadingStyle(nanOpacity, 'collaboration')).toBeDefined();
+  });
+
+  it('全部皮肤与异常定制派生值都通过真实包校验（导出的包自己导得回来）', () => {
+    for (const theme of ['sully', 'gpt', 'claude', 'gemini', 'kimi', 'deepseek'] as const) {
+      const style = deriveCollaborationReadingStyle(theme);
+      expect(coerceStoredReadingStyle(style, 'collaboration')).toEqual(style);
+    }
+    const weird = deriveCollaborationReadingStyle('sully', {
+      textColor: 'nope',
+      backgroundColor: 'url(x)',
+      borderRadius: 999,
+    });
+    expect(weird.borderRadiusPx).toBe(24);
+    expect(coerceStoredReadingStyle(weird, 'collaboration')).toEqual(weird);
+  });
+});

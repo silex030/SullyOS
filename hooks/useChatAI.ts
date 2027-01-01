@@ -2,7 +2,7 @@ import { useState, useRef, useEffect, MutableRefObject } from 'react';
 import { CharacterProfile, UserProfile, Message, Emoji, EmojiCategory, GroupProfile, RealtimeConfig, CharacterBuff, Amsg2ExpiredNoticeRecord } from '../types';
 import { DB } from '../utils/db';
 import { ChatPrompts } from '../utils/chatPrompts';
-import { safeFetchJson, safeResponseJson } from '../utils/safeApi';
+import { safeFetchJson, safeResponseJson, STREAM_IDLE_TIMEOUT_MS } from '../utils/safeApi';
 import { observeFinalChatRequest } from '../utils/requestPrefixObserver';
 import { KeepAlive } from '../utils/keepAlive';
 import { ContextBuilder } from '../utils/context';
@@ -94,6 +94,13 @@ import {
     getMemoryPalaceHighWaterMarkForContext,
     loadCharacterContextRange,
 } from '../utils/chatContextRange';
+
+// ─── 主聊天请求超时 ───
+// 非流式：timeoutMs 覆盖到响应体读完（拿到响应头就清定时器会让挂死的正文永久 await）。
+// 流式：整条流给一个宽松的硬上限兜底；连接空闲超过 STREAM_IDLE_TIMEOUT_MS 时由
+// readBodyWithStreaming 的空闲 watchdog 中止（只要还在持续吐数据就不会误杀长生成）。
+const CHAT_REQUEST_TIMEOUT_MS = 300_000;
+const CHAT_STREAM_MAX_MS = 900_000;
 
 // ─── 云端情绪评估的安全网定时器（模块级，按角色）───
 // 为什么不放 hook 里：结论（emotionDone）是全局事件，用户切了角色、离开聊天页之后
@@ -354,6 +361,9 @@ export const useChatAI = ({
     const music = useMusic();
 
     const [isTyping, setIsTyping] = useState(false);
+    // 并发闸读 ref 而不是 state 闭包：同一 tick 里连续两次 triggerAI 时 state 还都是 false，
+    // 只用闭包 isTyping 会双双放行；ref 在首个调用同步置 true 后立刻挡住第二个。
+    const isTypingRef = useRef(false);
     // 流式预览气泡：stream 开启时，已完成行与安全尾句随增量以临时气泡上屏。
     // 流结束后由 applyAssistantPostProcessing 正常落库渲染，预览随即清空 —— 只影响体感，不改持久化。
     const [streamingBubbles, setStreamingBubbles] = useState<string[]>([]);
@@ -432,6 +442,9 @@ export const useChatAI = ({
     useEffect(() => {
         if (!char?.id) return;
         const charIdAtMount = char.id;
+        // 监听器卸载后（切角色/组件卸载）仍在飞的评估不得再写任何状态。
+        let disposed = false;
+        const isStillCurrentChar = () => !disposed && currentCharIdRef.current === charIdAtMount;
 
         const runEvalForPushedChar = async (): Promise<void> => {
             // The listener is keyed by character ID, but settings may change without remounting it.
@@ -500,10 +513,13 @@ export const useChatAI = ({
                     return;
                 }
 
+                if (!isStillCurrentChar()) return;
                 setEmotionStatus('evaluating');
                 const innerState = await evaluateEmotionBackground(
                     evalChar, deps.userProfile, payload.systemPrompt, payload.cleanedApiMessages, emotionApi,
                 );
+                // 评估在飞期间切到了别的角色 / 卸载：结果不属于当前角色，丢弃且不碰状态。
+                if (!isStillCurrentChar()) return;
                 if (innerState) setEvolvedNarrative(innerState);
                 // 成功后清 pending. 失败不清 → 下次 mount drain 重试.
                 try { await ActiveMsgStore.clearPendingEmotionEval(charIdAtMount); } catch { /* ignore */ }
@@ -511,7 +527,7 @@ export const useChatAI = ({
                 console.warn('[post-push-emotion-eval] failed', e);
                 // 保留 pending 给下次 mount 重试
             } finally {
-                setEmotionStatus('');
+                if (isStillCurrentChar()) setEmotionStatus('');
             }
         };
 
@@ -550,6 +566,7 @@ export const useChatAI = ({
         }).catch(() => { /* ignore */ });
 
         return () => {
+            disposed = true;
             window.removeEventListener('post-push-emotion-eval', handler);
             window.removeEventListener('emotion-innerstate-updated', innerStateHandler);
             window.removeEventListener(CHAT_GEN_EVENTS.emotionDone, emotionDoneHandler);
@@ -565,6 +582,7 @@ export const useChatAI = ({
         turnAbortRef.current?.abort();
         turnAbortRef.current = null;
         genRef.current++;
+        isTypingRef.current = false;
         setIsTyping(false);
     }, [char?.id]);
     useEffect(() => {
@@ -572,6 +590,7 @@ export const useChatAI = ({
             turnAbortRef.current?.abort();
             turnAbortRef.current = null;
             genRef.current++;
+            isTypingRef.current = false;
         };
     }, []);
 
@@ -613,7 +632,7 @@ export const useChatAI = ({
     ) => {
         // 早退路径也要熄「发送准备中」灯: caller (Chat.tsx) 是先 setInstantSendingActive(true)
         // 再调 triggerAI 的, 这里 return 掉而不通知的话指示灯会永远亮着。
-        if (isTyping || !char) { onInstantPosted?.(); return; }
+        if (isTypingRef.current || isTyping || !char) { onInstantPosted?.(); return; }
         const effectiveApi = overrideApiConfig || apiConfig;
         if (!effectiveApi.baseUrl) { alert("请先在设置中配置 API URL"); onInstantPosted?.(); return; }
 
@@ -627,6 +646,7 @@ export const useChatAI = ({
             ? { ...char, buffInjection: '', activeBuffs: [] }
             : char;
 
+        isTypingRef.current = true;
         setIsTyping(true);
         setStreamingBubbles([]);
         setStreamingThinking('');
@@ -855,6 +875,7 @@ export const useChatAI = ({
             let airpInstruction: string | undefined;
             airpDirectorOutputRef.current = undefined;
             if (char.airp?.enabled) {
+                if (!turnAlive()) return;
                 const extractMsgText = (content: any): string => {
                     if (typeof content === 'string') return content;
                     if (Array.isArray(content)) {
@@ -871,6 +892,7 @@ export const useChatAI = ({
                     const latestUser = [...contextMsgs].reverse().find((m) => m.role === 'user');
                     const latestUserMessage = latestUser ? extractMsgText(latestUser.content) : '';
                     const snapshot = await buildAirpRuntimeSnapshot(char, { recentDialogueTail: airpTail });
+                    if (!turnAlive()) return;
                     const run = await runAirpDirector(
                         char,
                         { baseUrl, apiKey: effectiveApi.apiKey || 'sk-none', model: char.airp?.directorModel || effectiveApi.model },
@@ -886,6 +908,7 @@ export const useChatAI = ({
                             }),
                         },
                     );
+                    if (!turnAlive()) return;
                     if (run.ok && run.output) {
                         const block = renderDirectorInstruction(run.output);
                         if (block) airpInstruction = block;
@@ -908,6 +931,7 @@ export const useChatAI = ({
                 }
             }
 
+            if (!turnAlive()) return;
             const payload = await stageT('payload', buildChatRequestPayload({
                 char: charForGen, userProfile, groups, emojis, categories,
                 historyMsgs: contextMsgs,
@@ -954,6 +978,7 @@ export const useChatAI = ({
                 timelyByWorker: instantChatRoute,
                 recallEntryPoint: 'chat_app',
             }));
+            if (!turnAlive()) return;
             const systemPrompt = payload.systemPrompt;
             const cleanedApiMessages = payload.cleanedApiMessages;
             const fullMessages = payload.fullMessages;
@@ -1004,13 +1029,15 @@ export const useChatAI = ({
             // 用户侧已排查确认当前渠道无该并发问题，2026-07 应用户要求取消延迟。
             // 上云模式不受影响：worker 那边自己安排评估的时机。
             const fireLocalEmotionEval = (emotionEvalEnabled && !cloudGenRoute && emotionApi) ? () => {
+                if (!turnAlive()) return;
                 setEmotionStatus('evaluating');
                 evaluateEmotionBackground(charForGen, userProfile, systemPrompt, cleanedApiMessages, emotionApi)
                     .then((innerState) => {
-                        if (innerState) setEvolvedNarrative(innerState);
+                        // 旧轮（切角色/新轮）的评估结论不能写进新角色状态。
+                        if (innerState && turnAlive()) setEvolvedNarrative(innerState);
                     })
                     .finally(() => {
-                        setEmotionStatus('');
+                        if (turnAlive()) setEmotionStatus('');
                     });
             } : null;
             // 交给云端跑的那份评估配置。两条上云路径共用同一个形状（提示词模板 + 副 API 凭据），
@@ -1332,6 +1359,7 @@ export const useChatAI = ({
                 return insertAmsg2TaskContextBlock(messages, block, payload.volatileTailIndex);
             };
 
+            if (!turnAlive()) return;
             // ─── Instant Push 分支 ───
             // 与本地 fetch 对称：sendInstantPushAndAwaitReply 内部完成 sub 获取 / push 监听 /
             // 300s 超时兜底，返回时 push 已落库（或失败）。外层 finally 统一清 isTyping /
@@ -1411,6 +1439,7 @@ export const useChatAI = ({
             // MCP（这次 POST 顺手把配置传上去了），云端答得了。排掉它的话，只要全局配着
             // 一台 enabled 的 MCP 服务器，即时对话就永远静默走回本地——设置页亮着
             // 「已开启」、界面毫无异样，正是 instant push 静默分流那个坑的复刻。
+            if (!turnAlive()) return;
             if (instantChatRoute) {
                 // 作废回执跟着 chat 段上云：检出（collectAmsg2TaskContext，带落台账的副作用）
                 // 在上面已经跑过了，本地路径靠 withAmsg2TaskContext 注入的排程清单和能力
@@ -1527,6 +1556,8 @@ export const useChatAI = ({
             } : undefined;
 
             // 主请求即将发出 → 立即并行发射情绪评估（错峰延迟已按用户要求取消，见定义处注释）。
+            // 旧轮已作废（切角色/新轮顶掉）时不再发射评估，也不启动在线租约/主请求。
+            if (!turnAlive()) return;
             fireLocalEmotionEval?.();
 
             // 同角色活跃会话租约：本地 fetch 路径本轮真实消息已落库、模型请求即将发出，
@@ -1538,13 +1569,20 @@ export const useChatAI = ({
                 startAmsgChatPresence(char.id, getLastRealUserMessageAt(contextMsgs));
             }
 
+            // 非流式请求：主请求 300s 硬超时覆盖到响应体读完；流式请求：整条流 15min 上限 +
+            // 空闲 watchdog（工具/双语等不走预览钩子的流式请求也走 SSE 读取，拿到同样的超时保护）。
+            const effectiveStreamHooks = userStream
+                ? { ...(streamHooks ?? {}), idleTimeoutMs: STREAM_IDLE_TIMEOUT_MS }
+                : undefined;
+            const chatTimeoutMs = userStream ? CHAT_STREAM_MAX_MS : CHAT_REQUEST_TIMEOUT_MS;
+
             let data: any;
             try {
                 spendLlmCall();
                 data = await safeFetchJson(`${baseUrl}/chat/completions`, {
                     method: 'POST', headers, signal: turnSignal,
                     body: JSON.stringify(observeFinalChatRequest(char.id, baseUrl, { ...baseReqBody, messages: withAmsg2TaskContext(baseReqBody.messages) }))
-                }, 2, 0, { appName: '消息', charId: char.id, charName: char.name, purpose: '聊天回复' }, streamHooks);
+                }, 2, chatTimeoutMs, { appName: '消息', charId: char.id, charName: char.name, purpose: '聊天回复' }, effectiveStreamHooks);
             } catch (e) {
                 let requestError: unknown = e;
                 const attemptedBody = {
@@ -1563,7 +1601,7 @@ export const useChatAI = ({
                         data = await safeFetchJson(`${baseUrl}/chat/completions`, {
                             method: 'POST', headers, signal: turnSignal,
                             body: JSON.stringify(observeFinalChatRequest(char.id, `${baseUrl}:claude-compat`, buildClaudeProxyCompatibilityBody(attemptedBody))),
-                        }, 0, 0, { appName: '消息', charId: char.id, charName: char.name, purpose: 'Claude 中转兼容重试' }, streamHooks);
+                        }, 0, chatTimeoutMs, { appName: '消息', charId: char.id, charName: char.name, purpose: 'Claude 中转兼容重试' }, effectiveStreamHooks);
                         requestError = null;
                     } catch (compatError) {
                         requestError = compatError;
@@ -1628,7 +1666,7 @@ export const useChatAI = ({
                 data = await safeFetchJson(`${baseUrl}/chat/completions`, {
                     method: 'POST', headers, signal: turnSignal,
                     body: JSON.stringify(fallbackBody)
-                }, 0, 0, { appName: '消息', charId: char.id, charName: char.name, purpose: 'MCP tools 兼容重试' });
+                }, 0, chatTimeoutMs, { appName: '消息', charId: char.id, charName: char.name, purpose: 'MCP tools 兼容重试' }, effectiveStreamHooks);
                 // 后续正文工具循环必须继续带着兼容协议；只把它放在这次重试请求里，下一跳
                 // 又退回原 messages，会让模型忘掉工具签名和「每步只输出一行」的约定。
                 baseReqBody.messages = fallbackBody.messages;
@@ -2370,6 +2408,8 @@ export const useChatAI = ({
                 airpDirectorOutput: airpDirectorOutputRef.current,
                 // 自主生活转述记账输入（C2）：本轮转述块里出现过的账本条目 id。
                 autonomyToldIds: payload.autonomyToldIds,
+                // 本轮取消信号：切角色 / 新轮顶掉后，旧轮后处理不再调模型、不再写库。
+                signal: turnSignal,
             });
 
             // 链接分享按需读片段：call/result 已在**每次工具执行后**成对写进「本轮触发消息」
@@ -2447,11 +2487,13 @@ export const useChatAI = ({
                     console.error('[share-excerpt] 分享工具记录仍有未写入历史的批次，保留在待补偿队列：', excerptPersist);
                 }
             }
-            KeepAlive.stop();
-            // 旧轮不碰 UI 状态：新轮活着时 typing 灯和预览属于它；切角色时灯已由 char?.id effect 熄过。
-            // （卸载时组件已死，setter 皆为 no-op。）
+            // 旧轮不碰 UI 状态/收尾信号：新轮活着时 typing 灯、预览、保活、在线租约与全局
+            // 横幅都属于它；切角色时灯已由 char?.id effect 熄过（卸载时 setter 皆为 no-op）。
             const settledCurrent = turnAlive();
             if (settledCurrent) {
+                // 保活只在当前轮收尾时停：旧轮 finally 停掉会把新轮的保活一起掐了。
+                KeepAlive.stop();
+                isTypingRef.current = false;
                 setIsTyping(false);
                 setStreamingBubbles([]);  // 错误/中断路径兜底清预览
                 setStreamingThinking('');
@@ -2459,18 +2501,18 @@ export const useChatAI = ({
                 setSearchStatus('');
                 setDiaryStatus('');
                 setXhsStatus('');
+                // 本轮生成结束（成功/失败/中断都经过）→ 停止本地续租；远端靠 45s TTL 自然失效。
+                // 未开过租约（instant push / 非 amsg2 角色）时是幂等 no-op。
+                stopAmsgChatPresence(char.id);
+                // 全局横幅熄灭（成功/失败/instant 均经过这里；OSContext 同时借它兜底刷新，
+                // 覆盖 catch 里落库的错误系统消息）。
+                announceChatGen(CHAT_GEN_EVENTS.replyEnd, { charId: char.id, charName: char.name });
+                // 兜底熄「发送准备中」灯 (幂等, 正常路径 deliver() 前已熄过)。不加的话
+                // config-missing / subscription-failed / 拼 context 阶段 throw 这些没走到
+                // POST 的路径都不会调 onInstantPosted, 头部「发送中…」徽章会卡死到刷新
+                // —— 2026-07 安卓用户实测: 订阅失败弹了错, 但三个小点到角色回复了都不消失。
+                onInstantPosted?.();
             }
-            // 本轮生成结束（成功/失败/中断都经过）→ 停止本地续租；远端靠 45s TTL 自然失效。
-            // 未开过租约（instant push / 非 amsg2 角色）时是幂等 no-op。
-            stopAmsgChatPresence(char.id);
-            // 全局横幅熄灭（成功/失败/instant 均经过这里；OSContext 同时借它兜底刷新，
-            // 覆盖 catch 里落库的错误系统消息）。
-            announceChatGen(CHAT_GEN_EVENTS.replyEnd, { charId: char.id, charName: char.name });
-            // 兜底熄「发送准备中」灯 (幂等, 正常路径 deliver() 前已熄过)。不加的话
-            // config-missing / subscription-failed / 拼 context 阶段 throw 这些没走到
-            // POST 的路径都不会调 onInstantPosted, 头部「发送中…」徽章会卡死到刷新
-            // —— 2026-07 安卓用户实测: 订阅失败弹了错, 但三个小点到角色回复了都不消失。
-            onInstantPosted?.();
 
             // 满血主动消息：一轮聊完把该角色标脏，fire_pack 随即批量同步到 worker 的
             // client_state（未配 amsg2 任务的角色在 markDirty 内直接忽略，零成本）。

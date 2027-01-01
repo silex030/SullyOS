@@ -5,6 +5,7 @@ import type { AirpToolExecutor } from './directorClient';
 import type { CityPlace } from '../amapCore';
 import type { WeatherData } from '../realtimeWorldCore';
 import { DB, openDB } from '../db';
+import { getLocalDateKey } from '../localDate';
 
 // 注入桩 dispatch：不 mock 真实工具，只验证「目录名 → 仓库真名」的映射与结果编码。
 const ctx = { char: { name: 'Aria' }, userProfile: { name: '小明' } } as unknown as AgenticToolCtx;
@@ -326,7 +327,7 @@ describe('createChatToolExecutor —— save_diary runner', () => {
         expect(await DB.getDiariesByCharId('char-diary')).toEqual([]);
     });
 
-    it('写一行可读日记，字段逐项符合 C1 约定（charPage 正文、UTC 日期、无 autoSync）', async () => {
+    it('写一行可读日记，字段逐项符合 C1 约定（charPage 正文、本地日期、无 autoSync）', async () => {
         const before = Date.now();
         const { executor } = makeDiaryExecutor();
 
@@ -340,7 +341,7 @@ describe('createChatToolExecutor —— save_diary runner', () => {
         const row = rows[0];
         expect(row.id).toMatch(/^airp-diary-tool-/);
         expect(row.charId).toBe('char-diary');
-        expect(row.date).toBe(new Date().toISOString().slice(0, 10));
+        expect(row.date).toBe(getLocalDateKey());
         expect(row.userPage).toEqual({ text: '', paperStyle: 'grid', stickers: [] });
         expect(row.charPage).toEqual({ text: '今天聊了咖啡。', paperStyle: 'plain', stickers: [] });
         expect(row.timestamp).toBeGreaterThanOrEqual(before);
@@ -367,14 +368,14 @@ describe('createChatToolExecutor —— save_diary runner', () => {
         expect(await DB.getDiariesByCharId('char-diary')).toHaveLength(2);
     });
 
-    it('同样正文跨 UTC 天：日期进了 id，留下两行', async () => {
+    it('同样正文跨本地天：日期进了 id，留下两行', async () => {
         const { executor } = makeDiaryExecutor();
         const nowSpy = vi.spyOn(Date, 'now');
 
         try {
-            nowSpy.mockReturnValue(Date.UTC(2026, 8, 17, 12, 0, 0));
+            nowSpy.mockReturnValue(new Date(2026, 8, 17, 12, 0, 0).getTime());
             await executor.executeTool('save_diary', { text: '跨天也要记。' });
-            nowSpy.mockReturnValue(Date.UTC(2026, 8, 18, 12, 0, 0));
+            nowSpy.mockReturnValue(new Date(2026, 8, 18, 12, 0, 0).getTime());
             await executor.executeTool('save_diary', { text: '跨天也要记。' });
         } finally {
             nowSpy.mockRestore();
@@ -384,6 +385,21 @@ describe('createChatToolExecutor —— save_diary runner', () => {
         expect(rows).toHaveLength(2);
         expect(new Set(rows.map((row) => row.date))).toEqual(new Set(['2026-09-17', '2026-09-18']));
         expect(new Set(rows.map((row) => row.id)).size).toBe(2);
+    });
+
+    it('本地凌晨写入按本地日期（不按 UTC 日期落到昨天）', async () => {
+        const { executor } = makeDiaryExecutor();
+        const nowSpy = vi.spyOn(Date, 'now');
+        try {
+            nowSpy.mockReturnValue(new Date(2026, 8, 18, 0, 30, 0).getTime());
+            await executor.executeTool('save_diary', { text: '凌晨也要记在当天。' });
+        } finally {
+            nowSpy.mockRestore();
+        }
+
+        const [row] = await DB.getDiariesByCharId('char-diary');
+        expect(row.date).toBe('2026-09-18');
+        expect(row.id).toMatch(/^airp-diary-tool-2026-09-18-/);
     });
 
     it('正文哈希确定性：同文本两次调用产出同一个 id，形状为日期 + 8 位十六进制', async () => {

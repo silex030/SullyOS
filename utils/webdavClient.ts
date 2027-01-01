@@ -37,6 +37,7 @@ type WebdavOptions = {
 };
 type WebdavResponse = {
     status: number;
+    headers: { get(name: string): string | null };
     text: () => Promise<string>;
     arrayBuffer: () => Promise<ArrayBuffer>;
 };
@@ -68,6 +69,7 @@ const webdavRequest = async (
     });
     return {
         status: res.status,
+        headers: res.headers,
         text: () => res.text(),
         arrayBuffer: () => res.arrayBuffer(),
     };
@@ -196,18 +198,84 @@ export const listBackups = async (config: CloudBackupConfig): Promise<CloudBacku
 const CHUNK_SIZE = 8 * 1024 * 1024;
 const MAX_CHUNK_RETRIES = 3;
 
+export interface ContentRangeInfo {
+    start: number;
+    end: number;
+    total: number | null;
+}
+
+/** 解析 HTTP Content-Range：`bytes start-end/total` 或 `bytes start-end/*`。 */
+export const parseContentRange = (header: string | null): ContentRangeInfo | null => {
+    if (!header) return null;
+    const m = /^bytes\s+(\d+)-(\d+)\/(\d+|\*)$/i.exec(header.trim());
+    if (!m) return null;
+    const start = Number(m[1]);
+    const end = Number(m[2]);
+    if (!Number.isSafeInteger(start) || !Number.isSafeInteger(end) || end < start) return null;
+    const total = m[3] === '*' ? null : Number(m[3]);
+    if (total !== null && (!Number.isSafeInteger(total) || end >= total)) return null;
+    return { start, end, total };
+};
+
+/** 协议/长度校验失败：不是瞬时网络错误，不重试（直接交给上层决定是否回退单次 GET）。 */
+class ChunkProtocolError extends Error {}
+/** 最终字节数与 file.size 不符：必须抛给调用方，不能静默返回截断/拼接坏包。 */
+class BackupDownloadSizeError extends Error {}
+
+type ChunkFetchResult =
+    | { kind: 'chunk'; buffer: ArrayBuffer }
+    | { kind: 'whole'; buffer: ArrayBuffer };
+
 const fetchChunk = async (
     config: CloudBackupConfig,
     path: string,
-    rangeHeader: string,
-): Promise<ArrayBuffer> => {
+    start: number,
+    end: number,
+    fileSize: number,
+): Promise<ChunkFetchResult> => {
+    const rangeHeader = `bytes=${start}-${end}`;
+    const expectedLen = end - start + 1;
     let lastErr: any = null;
     for (let attempt = 0; attempt < MAX_CHUNK_RETRIES; attempt++) {
         try {
             const res = await webdavRequest(config, path, 'GET', { range: rangeHeader });
-            if (res.status === 206 || res.status === 200) return await res.arrayBuffer();
+            if (res.status === 206) {
+                const info = parseContentRange(res.headers.get('content-range'));
+                if (!info || info.start !== start || info.end !== end
+                    || (info.total !== null && info.total !== fileSize)) {
+                    throw new ChunkProtocolError(
+                        `分块 Content-Range 不符：期望 bytes ${start}-${end}/${fileSize}，` +
+                        `收到 ${res.headers.get('content-range') ?? '(缺失)'}`,
+                    );
+                }
+                const lenHeader = res.headers.get('content-length');
+                if (lenHeader !== null && Number(lenHeader) !== expectedLen) {
+                    throw new ChunkProtocolError(`分块 Content-Length 不符：期望 ${expectedLen}，收到 ${lenHeader}`);
+                }
+                const buf = await res.arrayBuffer();
+                if (buf.byteLength !== expectedLen) {
+                    throw new ChunkProtocolError(`分块字节数不符：期望 ${expectedLen}，实际 ${buf.byteLength}`);
+                }
+                return { kind: 'chunk', buffer: buf };
+            }
+            if (res.status === 200) {
+                // 服务端忽略 Range：只有「取的是第一块且整包长度与 file.size 一致」才可当作整包接受。
+                if (start !== 0) {
+                    throw new ChunkProtocolError(`服务端忽略 Range 返回 200（offset=${start}），不能作为分块`);
+                }
+                const lenHeader = res.headers.get('content-length');
+                if (lenHeader !== null && Number(lenHeader) !== fileSize) {
+                    throw new ChunkProtocolError(`整包 Content-Length 不符：期望 ${fileSize}，收到 ${lenHeader}`);
+                }
+                const buf = await res.arrayBuffer();
+                if (buf.byteLength !== fileSize) {
+                    throw new ChunkProtocolError(`整包字节数不符：期望 ${fileSize}，实际 ${buf.byteLength}`);
+                }
+                return { kind: 'whole', buffer: buf };
+            }
             lastErr = new Error(`chunk HTTP ${res.status}`);
         } catch (e) {
+            if (e instanceof ChunkProtocolError || e instanceof BackupDownloadSizeError) throw e;
             lastErr = e;
         }
         await new Promise(r => setTimeout(r, 500 * (attempt + 1)));
@@ -230,15 +298,23 @@ export const downloadBackup = async (
                 let received = 0;
                 for (let start = 0; start < total; start += CHUNK_SIZE) {
                     const end = Math.min(start + CHUNK_SIZE - 1, total - 1);
-                    const buf = await fetchChunk(config, file.href, `bytes=${start}-${end}`);
-                    parts.push(buf);
-                    received += buf.byteLength;
+                    const chunk = await fetchChunk(config, file.href, start, end, total);
+                    if (chunk.kind === 'whole') {
+                        onProgress?.(100);
+                        return new Blob([chunk.buffer], { type: 'application/zip' });
+                    }
+                    parts.push(chunk.buffer);
+                    received += chunk.buffer.byteLength;
                     onProgress?.(Math.min(99, Math.floor((received / total) * 100)));
+                }
+                if (received !== total) {
+                    throw new BackupDownloadSizeError(`分块下载总字节数不符：期望 ${total}，实际 ${received}`);
                 }
                 const blob = new Blob(parts, { type: 'application/zip' });
                 onProgress?.(100);
                 return blob;
             } catch (e) {
+                if (e instanceof BackupDownloadSizeError) throw e;
                 // Most likely: the deployed Worker hasn't been redeployed with the
                 // X-WebDAV-Range header allowed by CORS preflight. Fall through to
                 // a single GET so small/medium backups still restore. (Won't help
@@ -253,9 +329,13 @@ export const downloadBackup = async (
         if (res.status !== 200 && res.status !== 206) return null;
         onProgress?.(50);
         const buf = await res.arrayBuffer();
+        if (Number.isFinite(file.size) && file.size > 0 && buf.byteLength !== file.size) {
+            throw new BackupDownloadSizeError(`下载字节数不符：期望 ${file.size}，实际 ${buf.byteLength}`);
+        }
         onProgress?.(100);
         return new Blob([buf], { type: 'application/zip' });
-    } catch {
+    } catch (e) {
+        if (e instanceof BackupDownloadSizeError) throw e;
         return null;
     }
 };

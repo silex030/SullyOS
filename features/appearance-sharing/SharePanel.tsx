@@ -21,6 +21,8 @@ import {
   type ParseShareResult,
 } from './package';
 import { applyShareVarsToElement } from './scopedStyle';
+import { coerceStoredReadingStyle } from './integration';
+import { shareOrDownloadFile } from '../../utils/shareExport';
 import type { ReadingStyle, ShareTarget } from './types';
 
 export interface SharePanelApi {
@@ -169,16 +171,14 @@ export function SharePanel({ target, current, onApply, registerApi }: SharePanel
   }, [current, target]);
 
   const handleExport = React.useCallback(() => {
-    const text = exportJson();
-    const blob = new Blob([text], { type: 'application/json' });
-    const url = URL.createObjectURL(blob);
-    const a = document.createElement('a');
-    a.href = url;
-    a.download = `appearance-share-${target}.json`;
-    document.body.appendChild(a);
-    a.click();
-    a.remove();
-    setTimeout(() => URL.revokeObjectURL(url), 1000);
+    void shareOrDownloadFile({
+      content: exportJson(),
+      fileName: `appearance-share-${target}.json`,
+      mimeType: 'application/json',
+      shareTitle: `外观分享 · ${TARGET_LABEL[target]}`,
+    }).catch(() => {
+      setError('导出失败，请重试；当前设置未改变');
+    });
   }, [exportJson, target]);
 
   const handleFile = React.useCallback(
@@ -212,8 +212,16 @@ export function SharePanel({ target, current, onApply, registerApi }: SharePanel
   );
 
   const apply = React.useCallback(() => {
-    onApply(draft);
-  }, [draft, onApply]);
+    // 应用前走真实包校验：非法样式（如外部预览或越界派生值）拒绝写入，避免
+    // 存进去后回读又被丢弃、界面看起来“应用了但没生效”。
+    const valid = coerceStoredReadingStyle(draft, target);
+    if (!valid) {
+      setError('当前预览样式不符合外观分享包格式，未应用；请重新导入合法分享包');
+      return;
+    }
+    setError(null);
+    onApply(valid);
+  }, [draft, onApply, target]);
 
   const cancel = React.useCallback(() => {
     // 取消同时使未完成的读取失效：迟到完成不得回写预览。
@@ -266,6 +274,8 @@ export function SharePanel({ target, current, onApply, registerApi }: SharePanel
         'aria-label': '导入分享包',
         onChange: (e: React.ChangeEvent<HTMLInputElement>) => {
           const f = e.target.files && e.target.files[0];
+          // 清空选择值：同一文件再次选择时浏览器才会重新触发 change。
+          e.target.value = '';
           if (f) void handleFile(f);
         },
       }),

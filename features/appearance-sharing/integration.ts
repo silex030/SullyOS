@@ -11,8 +11,8 @@
  */
 
 import type { CSSProperties } from 'react';
-import { parseSharePackage } from './package';
-import { SHARE_SCHEMA_VERSION, type ReadingStyle, type ShareTarget } from './types';
+import { isSafeShareColor, parseSharePackage } from './package';
+import { SHARE_SCHEMA_VERSION, STYLE_NUMERIC_BOUNDS, type ReadingStyle, type ShareTarget } from './types';
 import type { CollaborationUiTheme } from '../collaboration/types';
 
 /**
@@ -199,13 +199,30 @@ export function deriveCollaborationReadingStyle(
     case 'sully':
     default: {
       // 有真实 theme.ai 定制时按消费点同式派生（MessageBubble:1214-1216）：
-      // 前景取 ai.textColor（空回落 #1e293b），背景取 withAlpha 同算法
+      // 前景取 ai.textColor（空/非法回落 #1e293b），背景取 withAlpha 同算法
       // （ai.backgroundColor + ai.opacity，下限 0.18），圆角取 ai.borderRadius；
       // 无定制回落默认主题（makers 默认 ai / bubbleSchema）。
-      // 调用方 ApiSettingsPanel:635 已传入真实 theme.ai。
-      const foreground = sullyAi?.textColor || '#1e293b';
-      const background = applyBubbleOpacity(sullyAi?.backgroundColor, sullyAi?.opacity, '#ffffff');
-      const borderRadiusPx = sullyAi?.borderRadius ?? 20;
+      // 派生结果必须是合法分享包样式（颜色仅 hex/rgb/hsl、圆角 ≤ 24），
+      // 否则导出的包自己导不回来，应用后回读也会被丢弃；越界/非法值规范化到边界/回落值。
+      const foreground = normalizeShareColor(sullyAi?.textColor, '#1e293b');
+      const rawOpacity =
+        typeof sullyAi?.opacity === 'number' && Number.isFinite(sullyAi.opacity)
+          ? sullyAi.opacity
+          : undefined;
+      const rawBackground =
+        typeof sullyAi?.backgroundColor === 'string' ? sullyAi.backgroundColor.trim() : undefined;
+      const background = normalizeShareColor(
+        applyBubbleOpacity(rawBackground, rawOpacity, '#ffffff'),
+        '#ffffff',
+      );
+      const rawRadius = sullyAi?.borderRadius;
+      const borderRadiusPx =
+        typeof rawRadius === 'number' && Number.isFinite(rawRadius)
+          ? Math.min(
+              STYLE_NUMERIC_BOUNDS.borderRadiusPx.max,
+              Math.max(STYLE_NUMERIC_BOUNDS.borderRadiusPx.min, rawRadius),
+            )
+          : 20;
       return {
         background,
         foreground,
@@ -217,6 +234,12 @@ export function deriveCollaborationReadingStyle(
       };
     }
   }
+}
+
+function normalizeShareColor(value: string | undefined, fallback: string): string {
+  if (typeof value !== 'string') return fallback;
+  const trimmed = value.trim();
+  return isSafeShareColor(trimmed) ? trimmed : fallback;
 }
 
 /** 面板 current：已保存有效值优先，否则当前真实视觉。 */

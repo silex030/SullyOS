@@ -1,7 +1,6 @@
 // @vitest-environment jsdom
 
-// useBlobRefUrl 契约测试 —— 钉住委托 @rei-standard/blob-store/react 后的两条关键语义
-// （SDK 侧说好的行为测试随首个消费者落地，就是这份）：
+// useBlobRefUrl 契约测试 —— 钉住三条关键语义：
 //   1. 令牌 → 令牌切换期间返回 undefined，绝不把上一个（已 revoke 的）objectURL 吐给渲染层；
 //   2. 非令牌值在渲染期直接透传，不等 effect、无一帧滞后（含 value 变化的那一帧）。
 // 外加第 3 条 SullyOS 特有分支：builtin-room-asset:// 令牌在首帧就解析成当前部署 URL。
@@ -65,7 +64,7 @@ afterEach(() => {
     container.remove();
 });
 
-describe('useBlobRefUrl 契约（委托 SDK useBlobUrl 后的语义）', () => {
+describe('useBlobRefUrl 契约', () => {
     it('令牌 → 令牌切换期间返回 undefined，不吐已 revoke 的旧 objectURL', async () => {
         const refA = await putImageBlob(dataUrlToBlob(TINY_PNG_A));
         const refB = await putImageBlob(dataUrlToBlob(TINY_PNG_B));
@@ -80,9 +79,14 @@ describe('useBlobRefUrl 契约（委托 SDK useBlobUrl 后的语义）', () => {
 
         // 切到令牌 B：同步 act 里提交 + 跑完 effect，但 B 的 Blob 是异步读的、此刻还没解析完。
         // 契约：此时 hook 返回 undefined，而不是已被 revoke 的 objectURL_A。
+        const switchFrameIndex = frames.length;
         act(() => root.render(createElement(Probe, { value: refB })));
         expect(frames[frames.length - 1]).toBeUndefined();
         expect(frames[frames.length - 1]).not.toBe(urlA);
+        // 切换后的每一帧（包括渲染首帧）都不得再吐出旧 URL。
+        for (const frame of frames.slice(switchFrameIndex)) {
+            expect(frame).not.toBe(urlA);
+        }
         // 旧 URL 在切换时就被 revoke（不泄漏，也正因如此绝不能再吐给渲染层）。
         expect(revokeObjectURL).toHaveBeenCalledWith(urlA);
 
@@ -91,6 +95,32 @@ describe('useBlobRefUrl 契约（委托 SDK useBlobUrl 后的语义）', () => {
         const urlB = frames[frames.length - 1]!;
         expect(urlB).toMatch(/^blob:mock-/);
         expect(urlB).not.toBe(urlA);
+        for (const frame of frames.slice(switchFrameIndex)) {
+            expect(frame).not.toBe(urlA);
+        }
+    });
+
+    it('令牌 A → B → A 中途切回时也不会吐回已 revoke 的旧 URL', async () => {
+        const refA = await putImageBlob(dataUrlToBlob(TINY_PNG_A));
+        const refB = await putImageBlob(dataUrlToBlob(TINY_PNG_B));
+        const { frames, Probe } = makeProbe();
+
+        act(() => root.render(createElement(Probe, { value: refA })));
+        await flushUntil(() => frames[frames.length - 1] !== undefined);
+        const firstUrlA = frames[frames.length - 1]!;
+
+        act(() => root.render(createElement(Probe, { value: refB })));
+        const backFrameIndex = frames.length;
+        act(() => root.render(createElement(Probe, { value: refA })));
+        // 旧 urlA 已在切到 B 时被 revoke；切回 A 后必须等新 objectURL 建好。
+        expect(frames[frames.length - 1]).toBeUndefined();
+        await flushUntil(() => frames[frames.length - 1] !== undefined);
+        const secondUrlA = frames[frames.length - 1]!;
+        expect(secondUrlA).toMatch(/^blob:mock-/);
+        expect(secondUrlA).not.toBe(firstUrlA);
+        for (const frame of frames.slice(backFrameIndex)) {
+            expect(frame).not.toBe(firstUrlA);
+        }
     });
 
     it('非令牌值渲染期直接透传，无一帧滞后（含 undefined 与 value 变化帧）', async () => {

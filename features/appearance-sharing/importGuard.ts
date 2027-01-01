@@ -20,7 +20,9 @@ export function findIllegalDateReadingStyle(data: unknown): IllegalDateReadingSt
   if (!data || typeof data !== 'object' || Array.isArray(data)) return null;
   const characters = (data as { characters?: unknown }).characters;
   if (characters === undefined) return null;
-  if (!Array.isArray(characters)) return null;
+  // characters 存在但不是数组：备份/导入链会把非数组当空表处理并清空现有角色，
+  // 必须在任何清表前整包拒绝（index -1 表示顶层 characters 字段本身非法）。
+  if (!Array.isArray(characters)) return { index: -1, id: null };
   for (let index = 0; index < characters.length; index += 1) {
     const entry = characters[index];
     if (!entry || typeof entry !== 'object' || Array.isArray(entry)) continue;

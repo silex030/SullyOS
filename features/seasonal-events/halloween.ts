@@ -207,7 +207,10 @@ export async function tryPersistCollect(
   todayKey: string,
   now: number = Date.now(),
   mutex?: CrossDocMutex | null,
-): Promise<{ ok: true; state: HalloweenStateV1 } | { ok: false; state: HalloweenStateV1; error: string }> {
+): Promise<
+  | { ok: true; state: HalloweenStateV1 }
+  | { ok: false; state: HalloweenStateV1; error: string; raw?: string | null }
+> {
   if (!isOwnedHalloweenState(state, charId)) {
     return { ok: false as const, state, error: 'owner-mismatch' };
   }
@@ -216,7 +219,7 @@ export async function tryPersistCollect(
   return m.withLock(halloweenLockKey(charId), async () => {
     const meta = loadHalloweenMeta(storage, charId);
     if (meta.status === 'read-error') return { ok: false as const, state, error: 'read-error' };
-    if (meta.status === 'corrupt') return { ok: false as const, state, error: 'corrupt-blocked' };
+    if (meta.status === 'corrupt') return { ok: false as const, state, error: 'corrupt-blocked', raw: meta.raw };
     const stored = meta.status === 'ok' && meta.state ? meta.state : null;
     // 已领取保护：盘上或本地任一 claimed 即拒绝，返回盘上最新态。
     if (stored?.claimed || state.claimed) {

@@ -4414,6 +4414,10 @@ export interface FullBackupData {
     mcdLocal?: Record<string, string>;         // 麦当劳：token + 启用状态（存 localStorage）
     mcpLocal?: Record<string, string>;         // 通用 MCP：用户自配的服务器列表（存 localStorage）
     desktopSkinLocal?: Record<string, string>; // 桌面皮肤偏好：电子宠物/手游风的界面配色 + 看板 banner（存 localStorage；看板图令牌导出时解析为 data URL）
+    /** 设备本地图片/偏好指针：按角色看板图/文字色（tama_board_img_* / tama_board_fg_*）、
+     *  假摄像头图 sully-call-fake-camera-image-v1、番茄钟偏好 pomodoro_prefs_v1。
+     *  key 为 localStorage 原始键名；旧备份包无此字段时导入端不动本机现值。 */
+    deviceLocalPrefs?: Record<string, string>;
     songs?: SongSheet[]; // Songwriting app data
     
     // Bank Data

@@ -641,7 +641,12 @@ const ApiSettingsPanel: React.FC<{
             <SharePanel
               target="collaboration"
               current={collabShareCurrent}
-              onApply={style => setDraft(previous => ({ ...previous, readingStyle: style }))}
+              onApply={style => {
+                // 应用前按分享包真实校验复核；非法样式拒绝写入，避免回读丢弃。
+                const valid = coerceStoredReadingStyle(style, 'collaboration');
+                if (!valid) return;
+                setDraft(previous => ({ ...previous, readingStyle: valid }));
+              }}
             />
           </section>
 

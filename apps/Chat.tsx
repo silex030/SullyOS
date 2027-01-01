@@ -46,6 +46,7 @@ import LuckinMiniApp from '../components/luckin/LuckinMiniApp';
 import LuckinLocationModal from '../components/luckin/LuckinLocationModal';
 import LuckinHelpModal from '../components/luckin/LuckinHelpModal';
 import { PRESET_THEMES, DEFAULT_ARCHIVE_PROMPTS } from '../components/chat/ChatConstants';
+import { resolveArchivePromptSelection } from '../utils/archivePromptSelection';
 import { resolveChatTheme } from '../utils/groupChat/theme';
 import ChatHeader from '../components/chat/ChatHeaderShell';
 import CharacterEntryTransition from '../components/chat/CharacterEntryTransition';
@@ -1196,7 +1197,9 @@ const Chat: React.FC = () => {
             setScheduleData(null);
             return;
         }
+        let cancelled = false;
         getDailyScheduleForChar(char).then(existing => {
+            if (cancelled) return;
             if (!existing) {
                 // Generate in background, don't block chat
                 generateDailySchedule(char, false);
@@ -1204,6 +1207,7 @@ const Chat: React.FC = () => {
                 setScheduleData(existing);
             }
         }).catch(() => {});
+        return () => { cancelled = true; };
     }, [activeCharacterId, char?.scheduleFeatureEnabled, char?.customTimezoneEnabled, char?.customTimezone, charDateKey]);
 
     // 每次真正打开聊天设置时从角色持久化值重新初始化；避免用户在记忆宫殿页
@@ -1218,26 +1222,24 @@ const Chat: React.FC = () => {
 
     // Load all messages when history-manager modal opens
     useEffect(() => {
-        if (modalType === 'history-manager' && activeCharacterId) {
-            DB.getMessagesByCharId(activeCharacterId, true).then(allMsgs => {
-                // 范围管理必须使用 AI 可能读取的完整私聊序列，不能先按聊天界面显示偏好
-                // 隐掉系统/约会/通话消息，否则「最近 N 条」起点会与真实 prompt 发生偏移。
-                setAllHistoryMessages(allMsgs);
-            });
-        }
+        if (modalType !== 'history-manager' || !activeCharacterId) return;
+        let cancelled = false;
+        DB.getMessagesByCharId(activeCharacterId, true).then(allMsgs => {
+            // 范围管理必须使用 AI 可能读取的完整私聊序列，不能先按聊天界面显示偏好
+            // 隐掉系统/约会/通话消息，否则「最近 N 条」起点会与真实 prompt 发生偏移。
+            if (!cancelled) setAllHistoryMessages(allMsgs);
+        });
+        return () => { cancelled = true; };
     }, [modalType, activeCharacterId]);
 
     useEffect(() => {
         const savedPrompts = localStorage.getItem('chat_archive_prompts');
-        if (savedPrompts) {
-            try {
-                const parsed = JSON.parse(savedPrompts);
-                const merged = [...DEFAULT_ARCHIVE_PROMPTS, ...parsed.filter((p: any) => !p.id.startsWith('preset_'))];
-                setArchivePrompts(merged);
-            } catch(e) {}
-        }
-        const savedId = localStorage.getItem('chat_active_archive_prompt_id');
-        if (savedId && archivePrompts.some(p => p.id === savedId)) setSelectedPromptId(savedId);
+        const { prompts, selectedId } = resolveArchivePromptSelection(
+            savedPrompts,
+            localStorage.getItem('chat_active_archive_prompt_id'),
+        );
+        if (savedPrompts) setArchivePrompts(prompts);
+        if (selectedId) setSelectedPromptId(selectedId);
     }, []);
 
     useEffect(() => {
@@ -2197,17 +2199,16 @@ const Chat: React.FC = () => {
     }, [char, reloadMessages]);
 
     // --- Schedule Handlers ---
-    const loadSchedule = async () => {
-        if (!char) return;
-        if (!isScheduleFeatureOn(char)) { setScheduleData(null); return; }
-        const s = await getDailyScheduleForChar(char);
-        setScheduleData(s);
-    };
-
     // Load schedule when modal opens
     React.useEffect(() => {
-        if (modalType === 'schedule') loadSchedule();
-    }, [modalType]);
+        if (modalType !== 'schedule' || !char) return;
+        if (!isScheduleFeatureOn(char)) { setScheduleData(null); return; }
+        let cancelled = false;
+        getDailyScheduleForChar(char).then(s => {
+            if (!cancelled) setScheduleData(s);
+        });
+        return () => { cancelled = true; };
+    }, [modalType, activeCharacterId]);
 
     // 日程表随 fire_pack 一起上云（角色到点按它说自己在干嘛），改完要让云端那份跟上：
     // 用户把「健身」改成「在家养病」，角色晚上还说「刚从健身房回来」就穿帮了。
@@ -2304,7 +2305,8 @@ const Chat: React.FC = () => {
         try {
             const result = await generateDailyScheduleForChar(targetChar, userProfile, apiConfig, forceRegenerate);
             if (result) {
-                setScheduleData(result);
+                // 切角色期间旧角色的后台生成可能晚返回，不能覆盖当前角色的日程显示。
+                if (targetChar.id === activeCharIdRef.current) setScheduleData(result);
                 // 跨天后台重新生成也要刷云端：不刷的话角色到点照着昨天的作息表说话
                 markAmsgStateDirty({ char: targetChar, userProfile, groups, realtimeConfig });
             }

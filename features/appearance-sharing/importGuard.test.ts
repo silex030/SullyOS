@@ -45,4 +45,12 @@ describe('assertNoIllegalDateReadingStyle（DB/OSContext 共用纯预检）', ()
     const data = { characters: [{ id: 'x', dateReadingStyle: { ...VALID, fontFamily: 'nope' } }] };
     expect(() => assertNoIllegalDateReadingStyle(data)).toThrow(/约会阅读样式/);
   });
+  it('characters 存在但非数组时判违规整包拒绝（字段缺席才是旧包兼容）', () => {
+    for (const bad of [null, {}, 'x', 0, true]) {
+      expect(findIllegalDateReadingStyle({ characters: bad })).toEqual({ index: -1, id: null });
+      expect(() => assertNoIllegalDateReadingStyle({ characters: bad })).toThrow(/约会阅读样式/);
+    }
+    expect(findIllegalDateReadingStyle({})).toBeNull();
+    expect(findIllegalDateReadingStyle({ characters: undefined })).toBeNull();
+  });
 });

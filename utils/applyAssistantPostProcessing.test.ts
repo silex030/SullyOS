@@ -683,3 +683,47 @@ describe('XHS_SHARE tag whitespace tolerance', () => {
     }, 20000);
 });
 
+describe('取消信号：旧轮后处理不再调模型/写库', () => {
+    it('signal 已 abort：直接返回，二轮指令不发请求也不落库', async () => {
+        const charId = `c-cancel-${Date.now()}`;
+        const fetchSpy = vi.fn(async () => { throw new Error('should not fetch'); });
+        vi.stubGlobal('fetch', fetchSpy);
+        try {
+            const controller = new AbortController();
+            controller.abort();
+            const ctx = makeCtx(charId, []);
+            ctx.signal = controller.signal;
+            ctx.fullMessages = [{ role: 'user', content: 'hi' }];
+
+            await applyAssistantPostProcessing('[[SEARCH: 今天天气]] 你好呀', ctx);
+
+            expect(fetchSpy).not.toHaveBeenCalled();
+            expect(await DB.getRecentMessagesByCharId(charId, 20)).toHaveLength(0);
+            expect(ctx.hooks.setMessages).not.toHaveBeenCalled();
+        } finally {
+            vi.unstubAllGlobals();
+        }
+    }, 20000);
+
+    it('renderAndPersist 中途作废：已落库的气泡保留，后续气泡不再写入', async () => {
+        const charId = `c-cancel-mid-${Date.now()}`;
+        const controller = new AbortController();
+        const ctx = makeCtx(charId, []);
+        ctx.instantRender = true;
+        ctx.signal = controller.signal;
+        const rawSetMessages = ctx.hooks.setMessages;
+        ctx.hooks.setMessages = vi.fn((msgs: any[]) => {
+            rawSetMessages(msgs);
+            // 第一条气泡落库并通知 UI 后本轮被顶掉（切角色 / 新轮）。
+            controller.abort();
+        });
+
+        await applyAssistantPostProcessing('第一句话\n第二句话', ctx);
+
+        const saved = (await DB.getRecentMessagesByCharId(charId, 20))
+            .filter(m => m.role === 'assistant')
+            .map(m => m.content);
+        expect(saved).toEqual(['第一句话']);
+    }, 20000);
+});
+

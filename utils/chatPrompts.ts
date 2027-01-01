@@ -1000,6 +1000,8 @@ ${uname} 的化身正挂在《彼方》的【${roomName}】${act ? `，状态写
         // 对方这一轮明确在要图（自拍/照片/画一张…）时，给生图规则追加一句硬提醒。
         // 只在「发送时刻」构建的提示词上判定：fire_pack 是上次聊天时烤好的模板，
         // 到点不是回复用户，判定会拿错上下文（lastUserMessageWantsImage 见 imageRequestIntent）。
+        // 提醒本身**不进 stable**（会随每轮是否要图变化，写进 appRules 会让整个 system 前缀
+        // 缓存失效），改拼到易变的 volatileState 尾段（见下方 recency 前）。
         const wantsImageReminder = !forFirePack && lastUserMessageWantsImage(currentMsgs);
 
         // 聊天 App 行为规范已迁入提示词目录（chat.appRules，Preset App 可编辑/启停/恢复默认）。
@@ -1019,8 +1021,6 @@ ${uname} 的化身正挂在《彼方》的【${roomName}】${act ? `，状态写
                 : resolveManagedPromptSync('chat.appRules', getBuiltinContent('chat.appRules'));
             if (appRulesRaw !== null) {
                 const slotScheduleMessage = scheduleMessageTagEnabled ? `   - **定时发送消息**: 如果你想在未来某个时间主动发消息（比如晚安、早安或提醒），请单独起一行输出: \`[schedule_message | YYYY-MM-DD HH:MM:SS | fixed | 消息内容]\`，分行可以多输出很多该类消息。` : '';
-                const slotImageReminder = wantsImageReminder ? `
-    - **【本轮提醒】对方刚在要图**: 上一条是硬要求、不是可选项——这一轮回复里必须真的输出一张 \`[[GEN_IMAGE: 英文tag | portrait]]\`（画自己就用 @${char.name} 指代），不要只回「拍好了」「画好了」或发表情，也不要用文字描述图片来替代发图。` : '';
                 const slotNotionRead = notionEnabled ? `   - **翻阅日记(Notion)**: 你的记忆本身是完整可靠的，回忆过去优先靠记忆和 \`[[RECALL]]\`，**不需要**靠翻日记来"想起"事情。只有当你**自己**特别想重温那天日记里写下的心情、措辞或私密小细节时，才翻阅: \`[[READ_DIARY: 日期]]\`。支持格式: \`昨天\`、\`前天\`、\`3天前\`、\`1月15日\`、\`2024-01-15\`。` : '';
                 const slotFeishuRead = feishuEnabled ? `
    - **翻阅日记(飞书)**: 同上——回忆优先靠记忆和 \`[[RECALL]]\`，只有你自己想重温那天日记的内容时才用: \`[[FS_READ_DIARY: 日期]]\`。支持格式同上。` : '';
@@ -1290,7 +1290,9 @@ ${uname} 的化身正挂在《彼方》的【${roomName}】${act ? `，状态写
                 let appRules = appRulesRaw;
                 appRules = appRules.split('__SLOT_EMOJI_CONTEXT__').join(emojiContextStr);
                 appRules = appRules.split('__SLOT_SCHEDULE_MESSAGE__').join(slotScheduleMessage);
-                appRules = appRules.split('__SLOT_IMAGE_REMINDER__').join(slotImageReminder);
+                // 要图提醒已挪到 volatileState 尾段（不破坏稳定前缀缓存）；模板里的槽位必须清掉，
+                // 不能把占位符原样漏进 stable。
+                appRules = appRules.split('__SLOT_IMAGE_REMINDER__').join('');
                 appRules = appRules.split('__SLOT_NOTION_READ__').join(slotNotionRead);
                 appRules = appRules.split('__SLOT_FEISHU_READ__').join(slotFeishuRead);
                 appRules = appRules.split('__SLOT_USER_NOTES_READ__').join(slotUserNotesRead);
@@ -1399,6 +1401,12 @@ ${(await resolveVoiceActingGuide()) ?? ''}`;
         } else {
             // Voice is disabled — explicitly prohibit voice tags to prevent inertia from call/date history
             baseSystemPrompt += `\n\n[系统提示: 语音消息功能当前未开启。严禁使用 <语音>...</语音> 和 <字幕>...</字幕> 标签。所有回复必须是纯文字消息。]`;
+        }
+
+        // 本轮要图硬提醒：只在发送时刻判定，放在易变状态尾段（历史之后、总纲之前），
+        // 保持同样的硬提醒作用，但不再让每出现一次提醒就整段 system 前缀缓存失效。
+        if (wantsImageReminder) {
+            volatileState += `\n\n[系统提示｜本轮提醒] **【本轮提醒】对方刚在要图**: 上一条是硬要求、不是可选项——这一轮回复里必须真的输出一张 \`[[GEN_IMAGE: 英文tag | portrait]]\`（画自己就用 @${char.name} 指代），不要只回「拍好了」「画好了」或发表情，也不要用文字描述图片来替代发图。`;
         }
 
         // 总纲：放在整段上下文最末尾，借 recency 抢最强注意力——这是模型生成下一轮前

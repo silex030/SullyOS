@@ -375,16 +375,44 @@ const GZIP_MAGIC = [0x1f, 0x8b];
  * 「请求体不是合法的 JSON」。看魔数则三种情形都对：没解过的解开、替我们解过的原样读、
  * 压根没压的原样读。
  */
+const MAX_BODY_BYTES = 8 * 1024 * 1024;
+
+/** 流式读字节并封顶；超限取消流并抛 code=BODY_TOO_LARGE（解压炸弹防护）。 */
+const readCappedBytes = async (stream: ReadableStream<Uint8Array>, maxBytes: number): Promise<Uint8Array> => {
+  const reader = stream.getReader();
+  const chunks: Uint8Array[] = [];
+  let total = 0;
+  for (;;) {
+    const { done, value } = await reader.read();
+    if (done) break;
+    if (!value) continue;
+    total += value.length;
+    if (total > maxBytes) {
+      try { await reader.cancel(); } catch { /* ignore */ }
+      const err = new Error('body_too_large') as Error & { code?: string };
+      err.code = 'BODY_TOO_LARGE';
+      throw err;
+    }
+    chunks.push(value);
+  }
+  const out = new Uint8Array(total);
+  let offset = 0;
+  for (const c of chunks) { out.set(c, offset); offset += c.length; }
+  return out;
+};
+
 const readMaybeGzippedBody = async (request: Request): Promise<string> => {
   if ((request.headers.get('content-encoding') ?? '').toLowerCase() !== 'gzip') {
-    return request.text();
+    const plain = await readCappedBytes(request.body ?? new Response('').body!, MAX_BODY_BYTES);
+    return new TextDecoder().decode(plain);
   }
-  const raw = new Uint8Array(await request.arrayBuffer());
+  const raw = await readCappedBytes(request.body ?? new Response('').body!, MAX_BODY_BYTES);
   if (raw.length < 2 || raw[0] !== GZIP_MAGIC[0] || raw[1] !== GZIP_MAGIC[1]) {
     return new TextDecoder().decode(raw);
   }
-  const stream = new Response(raw).body!.pipeThrough(new DecompressionStream('gzip'));
-  return new Response(stream).text();
+  const stream = new Response(raw as unknown as BodyInit).body!.pipeThrough(new DecompressionStream('gzip')) as unknown as ReadableStream<Uint8Array>;
+  const decompressed = await readCappedBytes(stream, MAX_BODY_BYTES);
+  return new TextDecoder().decode(decompressed);
 };
 
 /** 客户端预加密的信封形状（上游 parseEncryptedBody 认的就是这三个字段）。 */
@@ -443,7 +471,10 @@ export const handleInstantChat = async (args: {
     const parsed = JSON.parse(text);
     if (!parsed || typeof parsed !== 'object' || Array.isArray(parsed)) throw new Error('not an object');
     body = parsed as Record<string, unknown>;
-  } catch {
+  } catch (err) {
+    if ((err as { code?: string } | null)?.code === 'BODY_TOO_LARGE') {
+      return fail(413, 'PAYLOAD_TOO_LARGE', '请求体超过大小上限（上限 8MB）');
+    }
     return fail(400, 'INVALID_JSON', '请求体不是合法的 JSON 对象');
   }
   if (!isEncryptedEnvelope(body.statePayload)) {

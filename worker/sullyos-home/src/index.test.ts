@@ -101,6 +101,20 @@ describe('sullyos-home 路由', () => {
     }
   });
 
+  it('未配置 AMSG_CLIENT_TOKEN → 503 fail-closed（带显式开关 hint）', async () => {
+    const res = await call({ DB: makeDb() }, '/home/memories?charId=c1', {}, '');
+    expect(res.status).toBe(503);
+    const body = await res.json() as any;
+    expect(body.hint).toContain('SULLYOS_HOME_ALLOW_ANONYMOUS');
+  });
+
+  it('只有显式 SULLYOS_HOME_ALLOW_ANONYMOUS=true 才放行匿名', async () => {
+    const env = { DB: makeDb(), SULLYOS_HOME_ALLOW_ANONYMOUS: 'true' };
+    expect((await call(env, '/home/memories?charId=c1', {}, '')).status).toBe(200);
+    const env1 = { DB: makeDb(), SULLYOS_HOME_ALLOW_ANONYMOUS: 'yes' };
+    expect((await call(env1, '/home/memories?charId=c1', {}, '')).status).toBe(503);
+  });
+
   it('POST /home/events：形状不对 → 400', async () => {
     const env = authedEnv(makeDb());
     const bad = [

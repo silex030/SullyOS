@@ -33,7 +33,7 @@ const HEX_COLOR = /^#(?:[0-9a-fA-F]{3}|[0-9a-fA-F]{6})$/;
 const RGB_COLOR = /^rgba?\(\s*\d{1,3}\s*,\s*\d{1,3}\s*,\s*\d{1,3}\s*(?:,\s*(?:0|1|0?\.\d+)\s*)?\)$/;
 const HSL_COLOR = /^hsla?\(\s*\d{1,3}\s*,\s*\d{1,3}%\s*,\s*\d{1,3}%\s*(?:,\s*(?:0|1|0?\.\d+)\s*)?\)$/;
 
-function isSafeColor(value: unknown): value is string {
+export function isSafeShareColor(value: unknown): value is string {
   if (typeof value !== 'string') return false;
   const v = value.trim();
   if (v.length > 64) return false;
@@ -100,7 +100,7 @@ function sanitizeStyle(input: unknown): { style?: ReadingStyle; error?: string }
   }
 
   for (const colorField of ['background', 'foreground', 'accent'] as const) {
-    if (!isSafeColor(style[colorField])) return { error: `颜色字段不合法：${colorField}（仅支持 #hex / rgb() / hsl()）` };
+    if (!isSafeShareColor(style[colorField])) return { error: `颜色字段不合法：${colorField}（仅支持 #hex / rgb() / hsl()）` };
   }
   if (!SHARE_FONT_FAMILIES.includes(style.fontFamily as any)) {
     return { error: '字体选择不合法（仅支持 sans / serif / rounded / mono）' };

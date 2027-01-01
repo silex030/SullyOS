@@ -4111,13 +4111,41 @@ function withSseAntiBufferingHeaders(resp) {
     headers
   });
 }
+var MAX_DECOMPRESSED_BODY_BYTES = 8 * 1024 * 1024;
+async function readStreamCapped(stream, maxBytes) {
+  const reader = stream.getReader();
+  const chunks = [];
+  let total = 0;
+  for (; ; ) {
+    const { done, value } = await reader.read();
+    if (done) break;
+    if (!value) continue;
+    total += value.length;
+    if (total > maxBytes) {
+      try {
+        await reader.cancel();
+      } catch {
+      }
+      throw new Error("BODY_TOO_LARGE");
+    }
+    chunks.push(value);
+  }
+  const merged = new Uint8Array(total);
+  let offset = 0;
+  for (const c of chunks) {
+    merged.set(c, offset);
+    offset += c.length;
+  }
+  return merged;
+}
 async function decodeGzipRequestBody(request) {
   if (request.headers.get("x-amsg-request-encoding") !== "gzip" || !request.body) {
     return request;
   }
-  const decompressed = await new Response(
-    request.body.pipeThrough(new DecompressionStream("gzip"))
-  ).arrayBuffer();
+  const decompressed = await readStreamCapped(
+    request.body.pipeThrough(new DecompressionStream("gzip")),
+    MAX_DECOMPRESSED_BODY_BYTES
+  );
   const headers = new Headers(request.headers);
   headers.delete("x-amsg-request-encoding");
   headers.delete("content-length");
@@ -4142,14 +4170,18 @@ var src_default = {
     let decodedRequest;
     try {
       decodedRequest = await decodeGzipRequestBody(request);
-    } catch {
-      return new Response(JSON.stringify({ error: "Failed to decompress request body" }), {
-        status: 400,
-        headers: {
-          ...corsHeaders(request, { extraHeaders: CORS_EXTRA_HEADERS }),
-          "Content-Type": "application/json"
+    } catch (err) {
+      const tooLarge = err instanceof Error && err.message === "BODY_TOO_LARGE";
+      return new Response(
+        JSON.stringify({ error: tooLarge ? "Request body too large after decompression" : "Failed to decompress request body" }),
+        {
+          status: tooLarge ? 413 : 400,
+          headers: {
+            ...corsHeaders(request, { extraHeaders: CORS_EXTRA_HEADERS }),
+            "Content-Type": "application/json"
+          }
         }
-      });
+      );
     }
     let body = null;
     try {

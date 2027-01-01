@@ -40,6 +40,7 @@ type MirrorMap = Record<string, unknown>;
 
 const MIRROR_KNOWN_REDACTORS: Record<string, (hit: { hit: boolean }, cfg: any) => void> = {
   os_api_config: stripApiConfig,
+  os_api_presets: stripApiConfig,
   study_api_config: stripApiConfig,
   world_home_api: stripApiConfig,
   os_realtime_config: stripRealtimeConfig,
@@ -63,7 +64,7 @@ const MIRROR_KNOWN_REDACTORS: Record<string, (hit: { hit: boolean }, cfg: any) =
  * 刻意不抹对象/数组、也不抹 `tokens`（设计 token）、`authMode` 这类正常配置，
  * 避免为了安全把非敏感设置一起清空。
  */
-const MIRROR_GENERIC_SECRET_FIELD = /(api_?key|apikey|token|secret|password|passphrase|cookie)$/i;
+const MIRROR_GENERIC_SECRET_FIELD = /(api_?key|apikey|token|secret|password|passphrase|cookie|latentimagekey)$/i;
 
 function deepRedactMirrorValue(hit: { hit: boolean }, value: any, depth = 0): void {
   if (depth > 6 || !value || typeof value !== 'object') return;
@@ -175,21 +176,109 @@ function stripRealtimeConfig(hit: { hit: boolean }, cfg: any): void {
 }
 
 /** 不透明 Record<string,string>：键名命中即清空；值是含密钥键名的 JSON 也整值清空。 */
+function stripOpaqueMapEntry(hit: { hit: boolean }, map: any, k: string): void {
+  const v = map[k];
+  if (typeof v !== 'string' || v === '') return;
+  if (SECRET_KEY_PATTERN.test(k)) {
+    map[k] = '';
+    hit.hit = true;
+    return;
+  }
+  if ((v.startsWith('{') || v.startsWith('[')) && SECRET_JSON_PATTERN.test(v)) {
+    map[k] = '';
+    hit.hit = true;
+  }
+}
+
+/** 不透明 Record<string,string>：键名命中即清空；值是含密钥键名的 JSON 也整值清空。 */
 function stripOpaqueMap(hit: { hit: boolean }, map: any): void {
   if (!map || typeof map !== 'object' || Array.isArray(map)) return;
+  for (const k of Object.keys(map)) stripOpaqueMapEntry(hit, map, k);
+}
+
+const MCP_SERVERS_LOCAL_KEY = 'aetheros.mcp.servers';
+
+/**
+ * mcpLocal 的服务器清单是 JSON 文本：按结构逐字段脱敏（token / proxyKey /
+ * customHeaders[].value 只清值、留服务器条目与 URL / 头名），不再靠整值清空。
+ * 其余键仍按通用不透明 map 处理。
+ */
+function stripMcpLocal(hit: { hit: boolean }, map: any): void {
+  if (!map || typeof map !== 'object' || Array.isArray(map)) return;
   for (const k of Object.keys(map)) {
-    const v = (map as any)[k];
-    if (typeof v !== 'string' || v === '') continue;
-    if (SECRET_KEY_PATTERN.test(k)) {
-      (map as any)[k] = '';
-      hit.hit = true;
-      continue;
+    if (k === MCP_SERVERS_LOCAL_KEY && typeof map[k] === 'string' && map[k] !== '') {
+      let parsed: any;
+      try { parsed = JSON.parse(map[k]); } catch { parsed = null; }
+      if (Array.isArray(parsed)) {
+        let changed = false;
+        for (const server of parsed) {
+          if (!server || typeof server !== 'object' || Array.isArray(server)) continue;
+          const serverHit = { hit: false };
+          blankField(serverHit, server, 'token');
+          blankField(serverHit, server, 'proxyKey');
+          if (Array.isArray(server.customHeaders)) {
+            for (const header of server.customHeaders) blankField(serverHit, header, 'value');
+          }
+          if (serverHit.hit) {
+            hit.hit = true;
+            changed = true;
+          }
+        }
+        if (changed) {
+          map[k] = JSON.stringify(parsed);
+        }
+        // 已按结构处理过服务器清单：不再走整值启发式（否则清空后的 "token":"" 仍会被
+        // SECRET_JSON_PATTERN 命中，第二次脱敏把整份清单抹掉、hasBackupSecrets 永不为 false）。
+        continue;
+      }
     }
-    if ((v.startsWith('{') || v.startsWith('[')) && SECRET_JSON_PATTERN.test(v)) {
-      (map as any)[k] = '';
-      hit.hit = true;
-    }
+    stripOpaqueMapEntry(hit, map, k);
   }
+}
+
+/** 单个角色行上的密钥持有者：主动消息副 API / 情绪评估 API / 彼方独立 API / 嵌入 API。 */
+function stripCharacterSecrets(hit: { hit: boolean }, c: any): void {
+  if (!c || typeof c !== 'object') return;
+  stripApiConfig(hit, c.proactiveConfig?.secondaryApi);
+  stripApiConfig(hit, c.emotionConfig?.api);
+  stripApiConfig(hit, c.vrState?.api);
+  stripApiConfig(hit, c.activeMsg2Config?.secondaryApi);
+  stripApiConfig(hit, c.embeddingConfig);
+}
+
+/** 家园世界专属 API 覆盖。 */
+function stripWorldSecrets(hit: { hit: boolean }, world: any): void {
+  if (!world || typeof world !== 'object') return;
+  stripApiConfig(hit, world.api);
+}
+
+/** vr_settings 独立 API 行（{id:'api', config}）；其它行（apilog）不动。 */
+function stripVrSettingSecrets(hit: { hit: boolean }, row: any): void {
+  if (!row || typeof row !== 'object' || row.id !== 'api') return;
+  stripApiConfig(hit, row.config);
+}
+
+/** 协同工作设置里的沉浸 / 专注两套独立 API。 */
+function stripCollaborationSecrets(hit: { hit: boolean }, settings: any): void {
+  if (!settings || typeof settings !== 'object') return;
+  stripApiConfig(hit, settings.immersive);
+  stripApiConfig(hit, settings.focused);
+}
+
+/**
+ * 逐条 store 行脱敏（供 text_only 流式分片导出在写分片前调用；与整包 stripBackupSecrets
+ * 共用同一批持有者定义）。
+ */
+export function stripBackupStoreItemSecrets(storeName: string, item: any, _opts: { keepBackendConnection?: boolean } = {}): boolean {
+  if (!item || typeof item !== 'object') return false;
+  const hit = { hit: false };
+  switch (storeName) {
+    case 'characters': stripCharacterSecrets(hit, item); break;
+    case 'worlds': stripWorldSecrets(hit, item); break;
+    case 'vr_settings': stripVrSettingSecrets(hit, item); break;
+    default: break;
+  }
+  return hit.hit;
 }
 
 /**
@@ -210,11 +299,15 @@ export function stripBackupSecrets(data: any, opts: { keepBackendConnection?: bo
     for (const p of data.apiPresets) stripApiConfig(hit, p?.config);
   }
   if (Array.isArray(data.characters)) {
-    for (const c of data.characters) {
-      stripApiConfig(hit, c?.proactiveConfig?.secondaryApi);
-      stripApiConfig(hit, c?.emotionConfig?.api);
-    }
+    for (const c of data.characters) stripCharacterSecrets(hit, c);
   }
+  if (Array.isArray(data.worlds)) {
+    for (const w of data.worlds) stripWorldSecrets(hit, w);
+  }
+  if (Array.isArray(data.vrSettings)) {
+    for (const row of data.vrSettings) stripVrSettingSecrets(hit, row);
+  }
+  stripCollaborationSecrets(hit, data.collaborationSettings);
 
   blankField(hit, data.pushVapid, 'vapidPrivateKey');
   blankField(hit, data.instantPushConfig, 'clientToken');
@@ -237,7 +330,7 @@ export function stripBackupSecrets(data: any, opts: { keepBackendConnection?: bo
   // 静默忽略（无白名单校验），无害且不会回写 localStorage。
   stripOpaqueMap(hit, data.luckinLocal);
   stripOpaqueMap(hit, data.mcdLocal);
-  stripOpaqueMap(hit, data.mcpLocal);
+  stripMcpLocal(hit, data.mcpLocal);
   stripOpaqueMap(hit, data.worldHomeLocal);
   // Google 桥 token（localStorage aetheros.google.*）：随包带出即失守，键名命中 token 启发式即清空。
   stripOpaqueMap(hit, data.googleLocal);

@@ -207,12 +207,45 @@ describe('buildDenoLoaderSnippet', () => {
     const snippet = buildDenoLoaderSnippet('https://example.com/');
     expect(snippet).toContain('export {};');
     expect(snippet).toContain('const SITE = "https://example.com/";');
-    expect(snippet).toContain('fetch(`${SITE}instant-worker.deno.bundle.js`, { cache: "no-store" })');
+    expect(snippet).toContain('fetch(`${SITE}instant-worker.deno.bundle.js`, { cache: "no-store", signal: AbortSignal.timeout(15000) })');
     expect(snippet).toContain('await import(`data:application/javascript;charset=utf-8,${encodeURIComponent(code)}`);');
   });
 
   it('site 缺尾斜杠时自动补齐, 避免拼出错误 URL', () => {
     const snippet = buildDenoLoaderSnippet('https://example.com/sully');
     expect(snippet).toContain('const SITE = "https://example.com/sully/";');
+  });
+});
+
+describe('instantPushClient 请求超时', () => {
+  beforeEach(() => {
+    clearConfig();
+    setupValidConfig();
+    global.fetch = vi.fn().mockResolvedValue({
+      ok: true,
+      status: 200,
+      statusText: 'OK',
+      headers: new Map([['cf-ray', 'test']]) as any,
+      text: async () => '{"success":true}',
+    } as any);
+  });
+  afterEach(() => {
+    clearConfig();
+    vi.restoreAllMocks();
+  });
+
+  it('sendInstantPush 携带超时 signal', async () => {
+    await sendInstantPush(basePayload());
+    const init = vi.mocked(fetch).mock.calls[0][1] as RequestInit;
+    expect(init.signal).toBeTruthy();
+  });
+
+  it('probeInstantWorkerCapabilities 携带超时 signal', async () => {
+    await probeInstantWorkerCapabilities({
+      enabled: true,
+      workerUrl: 'https://worker.example.com',
+    } as any);
+    const init = vi.mocked(fetch).mock.calls[0][1] as RequestInit;
+    expect(init.signal).toBeTruthy();
   });
 });

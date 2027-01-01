@@ -77,7 +77,16 @@ function tx<T>(db: IDBDatabase, mode: IDBTransactionMode, fn: (store: IDBObjectS
 export function makeIndexedDbImagePort(dbName: string = PREVIEW_BLOB_DB): ImageStorePort {
     let dbPromise: Promise<IDBDatabase> | null = null;
     const db = () => {
-        if (!dbPromise) dbPromise = openDb(dbName);
+        if (!dbPromise) {
+            const pending = openDb(dbName);
+            dbPromise = pending;
+            // 打开失败（blocked/error）不缓存被拒 Promise：清空后下次读写重新打开，
+            // 否则一次瞬时失败会让本会话图片读写全部失效。
+            void pending.catch(() => {
+                if (dbPromise === pending) dbPromise = null;
+            });
+            return pending;
+        }
         return dbPromise;
     };
     let counter = 0;

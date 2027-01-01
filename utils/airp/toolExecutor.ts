@@ -5,6 +5,7 @@ import { isAmapAuthReady } from '../amapCore';
 import { resolveAmapAuth } from '../cityPlaces';
 import { fetchWeatherWithFallback, generateWeatherAdvice, type WeatherData } from '../realtimeWorldCore';
 import { DB } from '../db';
+import { getLocalDateKey } from '../localDate';
 
 /**
  * AIRP 能力目录里的工具名 → 真工具名 / 内部 runner 派发键。
@@ -190,7 +191,7 @@ async function runScheduleTool(
     }
 }
 
-const utcDateKey = (ms: number): string => new Date(ms).toISOString().slice(0, 10);
+const localDateKey = (ms: number): string => getLocalDateKey(new Date(ms));
 
 /**
  * 日记 id 的内容哈希：djb2 → 8 位十六进制。
@@ -218,12 +219,13 @@ function readCharId(ctx: AgenticToolCtx): string {
 
 /**
  * 日记 runner：按 Task-19 C1 的约定写角色侧一页——userPage 只是占位空页（grid），
- * charPage 存正文（plain），日期用 UTC 的 YYYY-MM-DD，不写 autoSync（自动同步时代的
+ * charPage 存正文（plain），日期用本地 YYYY-MM-DD（与 JournalApp 的本地日期索引一致，
+ * 否则 UTC+8 凌晨写的日记会落到昨天），不写 autoSync（自动同步时代的
  * 字段，这里没有）。空内容不写；DB 失败回文案，绝不抛给 directorClient。
  *
- * id 是内容寻址的：`airp-diary-tool-<UTC日期>-<正文哈希>`。同一天同样正文重复调用会
+ * id 是内容寻址的：`airp-diary-tool-<本地日期>-<正文哈希>`。同一天同样正文重复调用会
  * 命中同一个 id、被 IndexedDB 的 put 覆盖成一行（重滚一轮不会留重复日记）；正文变了
- * 或跨了 UTC 天就是新行。
+ * 或跨了本地天就是新行。
  */
 async function runSaveDiary(
     args: Record<string, unknown>,
@@ -236,7 +238,7 @@ async function runSaveDiary(
     if (!charId) return { ok: false, text: TEXT_DIARY_FAILED };
 
     const now = Date.now();
-    const date = utcDateKey(now);
+    const date = localDateKey(now);
     try {
         await DB.saveDiary({
             id: `airp-diary-tool-${date}-${hashDiaryText(text)}`,

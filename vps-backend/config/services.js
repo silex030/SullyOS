@@ -48,7 +48,7 @@ export const services = [
     envKeys: [
       'LLM_BASE_URL', 'LLM_API_KEY', 'LLM_MODEL', 'LLM_FALLBACKS',
       'LLM_TIMEOUT_MS', 'MCP_MAX_LOOPS', 'MCP_PINNED_TOOLS', 'MCP_SERVERS',
-      'AMSG_CLIENT_TOKEN',
+      'AMSG_CLIENT_TOKEN', 'MAIN_AGENT_ALLOW_ANONYMOUS',
       'DUFS_PORT', 'DUFS_AUTH', 'DUFS_ROOT',
       // 链接分享：main-agent 只做鉴权后的反代，解析在 social-content（8842）里跑。
       'SOCIAL_CONTENT_URL', 'SOCIAL_SERVICE_TOKEN', 'SHARE_LINKS_ENABLED',
@@ -119,7 +119,11 @@ export const services = [
     port: 8832,
     enabled: true, // ★ Step 2：已移植（DB 经 better-sqlite3 D1 适配器绑定，cron 每分钟 due-check）
     bundle: path.join(repoRoot, 'worker/amsg/worker.bundle.js'),
-    envKeys: ['AMSG_SECRET_KEY', 'AMSG_DB_PATH', 'AMSG_CLIENT_TOKEN'],
+    envKeys: [
+      'AMSG_MASTER_KEY', 'AMSG_SERVER_TOKEN', 'AMSG_CLIENT_TOKEN', 'AMSG_DB_PATH',
+      'TRAVEL_SESSION_SECRET', 'TRAVEL_OWNER_BOOTSTRAP_SECRET', 'TRAVEL_GEOMETRY_LICENSE',
+      'AUTONOMY_EXTERNAL_XHS_URL', 'AUTONOMY_EXTERNAL_AMAP_URL', 'AUTONOMY_EXTERNAL_READ_HOSTS',
+    ],
     db: {
       bindKey: 'DB',
       pathEnv: 'AMSG_DB_PATH',
@@ -133,7 +137,10 @@ export const services = [
     port: 8833,
     enabled: true, // ★ Step 2：已移植（DB 绑定 + cron 每 5 分钟 proactive-sweep）
     bundle: path.join(repoRoot, 'worker/proactive-push/worker.bundle.js'),
-    envKeys: ['AMSG_CLIENT_TOKEN', 'CLIENT_TOKEN', 'VAPID_PUBLIC_KEY', 'VAPID_PRIVATE_KEY', 'VAPID_EMAIL', 'VAPID_SUBJECT', 'HEARTBEAT_WINDOW_MS'],
+    envKeys: [
+      'AMSG_CLIENT_TOKEN', 'CLIENT_TOKEN', 'PROACTIVE_PUSH_ALLOW_ANONYMOUS',
+      'VAPID_PUBLIC_KEY', 'VAPID_PRIVATE_KEY', 'VAPID_EMAIL', 'VAPID_SUBJECT', 'HEARTBEAT_WINDOW_MS',
+    ],
     db: {
       bindKey: 'DB',
       pathEnv: 'PROACTIVE_DB_PATH',
@@ -148,7 +155,7 @@ export const services = [
     port: 8834,
     enabled: true, // ★ Step 3：唤醒桥（主代理 ↔ 推送链路转发，token 门 + 白名单 relay）
     bundle: path.join(repoRoot, 'worker/wake-bridge/worker.bundle.js'),
-    envKeys: ['WAKE_BRIDGE_TOKEN', 'AMSG_CLIENT_TOKEN', 'INSTANT_PUSH_URL', 'PROACTIVE_PUSH_URL'],
+    envKeys: ['WAKE_BRIDGE_TOKEN', 'WAKE_BRIDGE_ALLOW_ANONYMOUS', 'AMSG_CLIENT_TOKEN', 'INSTANT_PUSH_URL', 'PROACTIVE_PUSH_URL'],
     crons: [],
   },
   {
@@ -156,7 +163,7 @@ export const services = [
     port: 8835,
     enabled: true, // ★ Step 3：独立心跳收集器（报活/存活视图/死条目清理）
     bundle: path.join(repoRoot, 'worker/heartbeat/worker.bundle.js'),
-    envKeys: ['AMSG_CLIENT_TOKEN', 'HEARTBEAT_INTERVAL_SEC', 'HEARTBEAT_WINDOW_MS'],
+    envKeys: ['AMSG_CLIENT_TOKEN', 'HEARTBEAT_ALLOW_ANONYMOUS', 'HEARTBEAT_INTERVAL_SEC', 'HEARTBEAT_WINDOW_MS'],
     db: {
       bindKey: 'DB',
       pathEnv: 'HEARTBEAT_DB_PATH',
@@ -171,7 +178,7 @@ export const services = [
     port: 8837,
     enabled: true,
     bundle: path.join(repoRoot, 'worker/sullyos-home/worker.bundle.js'),
-    envKeys: ['AMSG_CLIENT_TOKEN', 'HOME_DB_PATH'],
+    envKeys: ['AMSG_CLIENT_TOKEN', 'SULLYOS_HOME_ALLOW_ANONYMOUS', 'HOME_DB_PATH'],
     db: {
       bindKey: 'DB',
       pathEnv: 'HOME_DB_PATH',

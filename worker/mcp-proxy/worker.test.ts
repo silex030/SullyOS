@@ -85,6 +85,48 @@ describe('mcp-proxy worker', () => {
         expect(calls).toHaveLength(0);
     });
 
+    it('IPv6 映射回环 / 未压缩 IPv6 回环 / 尾部点 localhost 同样被拒', async () => {
+        const calls = stubUpstream();
+        for (const bad of [
+            'http://[::ffff:127.0.0.1]/mcp',
+            'http://[::ffff:7f00:1]/mcp',
+            'http://[0:0:0:0:0:0:0:1]/mcp',
+            'http://localhost./mcp',
+            'http://[fe80::1]/mcp',
+        ]) {
+            const res = await callProxy(bad);
+            expect(res.status, bad).toBe(400);
+        }
+        expect(calls).toHaveLength(0);
+    });
+
+    it('上游 302 指向内网 → 400，不跟随重定向', async () => {
+        const calls: string[] = [];
+        vi.stubGlobal('fetch', vi.fn(async (url: any, init: any) => {
+            calls.push(String(url));
+            expect(init.redirect).toBe('manual');
+            return new Response(null, { status: 302, headers: { location: 'http://127.0.0.1:9000/secret' } });
+        }));
+        const res = await callProxy('https://mcp.example.com/mcp');
+        expect(res.status).toBe(400);
+        expect(calls).toHaveLength(1);
+    });
+
+    it('上游 302 指向公网 → 校验后跟随一次', async () => {
+        const calls: string[] = [];
+        vi.stubGlobal('fetch', vi.fn(async (url: any, init: any) => {
+            calls.push(String(url));
+            expect(init.redirect).toBe('manual');
+            if (calls.length === 1) {
+                return new Response(null, { status: 302, headers: { location: 'https://other.example.com/mcp' } });
+            }
+            return new Response('{"ok":true}', { status: 200, headers: { 'Content-Type': 'application/json' } });
+        }));
+        const res = await callProxy('https://mcp.example.com/mcp');
+        expect(res.status).toBe(200);
+        expect(calls).toEqual(['https://mcp.example.com/mcp', 'https://other.example.com/mcp']);
+    });
+
     it('OPTIONS 回显任意合法请求头，非法头被丢弃', async () => {
         stubUpstream();
         const res = await worker.fetch(new Request('https://mcp-proxy.test/', {

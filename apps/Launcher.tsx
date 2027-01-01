@@ -671,6 +671,7 @@ const Launcher: React.FC<{ desktop?: boolean }> = ({ desktop = false }) => {
   useEffect(() => { activePageIndexRef.current = activePageIndex; }, [activePageIndex]);
 
   useEffect(() => {
+      let cancelled = false;
       const loadData = async () => {
           // SAFEGUARD: If characters array is empty, reset widget char
           if (!characters || characters.length === 0) {
@@ -688,7 +689,9 @@ const Launcher: React.FC<{ desktop?: boolean }> = ({ desktop = false }) => {
                   DB.getMessagesByCharId(targetChar.id),
                   DB.getAllAnniversaries()
               ]);
-              
+              // 快速切换角色时，旧角色的响应该被丢弃，不能覆盖当前角色的组件数据。
+              if (cancelled) return;
+
               if (msgs.length > 0) {
                   const visibleMsgs = msgs.filter(m => m.role !== 'system');
                   if (visibleMsgs.length > 0) {
@@ -703,13 +706,14 @@ const Launcher: React.FC<{ desktop?: boolean }> = ({ desktop = false }) => {
               }
               setAnniversaries(annis);
           } catch (e) {
-              console.error(e);
+              if (!cancelled) console.error(e);
           }
       };
       
       if (isDataLoaded) {
           loadData();
       }
+      return () => { cancelled = true; };
   }, [activeCharacterId, lastMsgTimestamp, isDataLoaded, characters]); // Trigger on characters change
 
   // Schedule widget data loading (shown below SpecialMoments icon)
@@ -722,7 +726,11 @@ const Launcher: React.FC<{ desktop?: boolean }> = ({ desktop = false }) => {
 
   useEffect(() => {
       if (!scheduleChar || !isDataLoaded) return;
-      getDailyScheduleForChar(scheduleChar).then(s => setScheduleData(s)).catch(() => {});
+      let cancelled = false;
+      getDailyScheduleForChar(scheduleChar)
+          .then(s => { if (!cancelled) setScheduleData(s); })
+          .catch(() => {});
+      return () => { cancelled = true; };
   }, [scheduleChar, isDataLoaded, scheduleDateKey]);
 
   // Restore scroll position BEFORE paint to avoid visible flash/slide

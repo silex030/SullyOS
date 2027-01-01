@@ -22,6 +22,7 @@
  */
 
 import { DB } from './db';
+import { getLocalDateKey } from './localDate';
 import { mergeAutonomySettings } from './airp/autonomySettings';
 import { saveAirpEvents } from './airp/eventStore';
 import { materializeCommittedEvents } from './airp/worldStore';
@@ -68,8 +69,8 @@ const toDid = (value: unknown): AutonomyDid =>
     ? (value as AutonomyDid)
     : 'mixed';
 
-/** 日记日用 UTC YYYY-MM-DD（确定性选择：payload 不带角色时区日期）。 */
-const utcDateKey = (ms: number): string => new Date(ms).toISOString().slice(0, 10);
+/** 日记日用本地 YYYY-MM-DD（与 JournalApp 的本地日期索引口径一致）。 */
+const localDateKey = (ms: number): string => getLocalDateKey(new Date(ms));
 
 const readUsage = (raw: unknown): AutonomyHeartbeat['usage'] => {
   const rec = isRecord(raw) ? raw : {};
@@ -366,7 +367,7 @@ async function landAutonomyResult(input: LandInput): Promise<void> {
     await DB.saveDiary({
       id: `airp-diary-${exp.id}`,
       charId,
-      date: utcDateKey(atMs),
+      date: localDateKey(atMs),
       userPage: { text: '', paperStyle: 'grid', stickers: [] },
       charPage: { text: exp.note, paperStyle: 'plain', stickers: [] },
       timestamp: atMs,

@@ -55,6 +55,7 @@ describe('/latent 代理', () => {
         expect(res.status).toBe(202);
         expect(calls).toHaveLength(1);
         expect(calls[0].url).toBe('https://latent.moe/api/generate');
+        expect(calls[0].init.signal).toBeTruthy(); // 上游 fetch 必须带超时
         expect((calls[0].init.headers as Record<string, string>)['Authorization']).toBe(TOKEN);
         expect(await res.json()).toMatchObject({ id: 'job-1' });
     });

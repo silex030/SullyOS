@@ -283,6 +283,37 @@ describe('端到端：一次自主动作的完整链路（场景 D/E/K）', () =
     expect(await readReceipt(port, action.id)).toBeNull();
   });
 
+  it('早退拒绝（边界撤销 / 策略拒绝）通过 report 口上报 failed 回执', async () => {
+    const h = harness();
+    const tick = await tickCharacter(h.deps, CHAR);
+    const { action, permit } = await permitFor(h, tick.actionId!);
+
+    const reports: any[] = [];
+    const denied = await runLocalAction({
+      deps: h.deps,
+      port,
+      action,
+      installationId: 'install-e2e',
+      nowMs: NOW,
+      policyVersion: action.policyVersion,
+      permit,
+      boundaryFor: async () => ({ ...boundary, allowedKinds: [] }),
+      report: async (r) => { reports.push(r); return { ok: true }; },
+    });
+
+    expect(denied).toMatchObject({ status: 'failed', code: 'POLICY_DENIED' });
+    expect(reports).toHaveLength(1);
+    expect(reports[0]).toMatchObject({
+      actionId: action.id,
+      installationId: 'install-e2e',
+      leaseEpoch: action.leaseEpoch,
+      argsHash: action.argsHash,
+      status: 'failed',
+    });
+    expect(await diaryCount()).toBe(0);
+    expect(await readReceipt(port, action.id)).toBeNull();
+  });
+
   it('设备离线时动作停在 waiting_device（不说「App 已完成」）；设备回来可继续', async () => {
     const h = harness({ deviceOnline: false });
     const tick = await tickCharacter(h.deps, CHAR);

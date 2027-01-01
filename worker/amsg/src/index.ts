@@ -278,6 +278,10 @@ interface Env extends NativeFcmEnv {
   CF_API_TOKEN?: string;
   CF_ACCOUNT_ID?: string;
   CF_SCRIPT_NAME?: string;
+  /** 自更新显式开关（默认关）：'true' 才允许拉取并覆盖线上代码。 */
+  AMSG_SELF_UPDATE_ENABLED?: string;
+  /** 可选：期望的新 bundle SHA-256（64 hex，可带 sha256: 前缀）；不匹配拒绝覆盖。 */
+  AMSG_SELF_UPDATE_SHA256?: string;
   /**
    * 即时对话的起跳器（Durable Object）。类型上可选是因为老版本 Worker 上真的没有它，
    * 那种情况由 /instant-chat 明确报「需要更新 Worker」，见 instantChat.kickInstantTick。

@@ -27,6 +27,7 @@ import { createLogger } from '../src/shim/logger.js';
 import { createCfContext } from '../src/shim/cf-context.js';
 import { loadWorkerBundle } from '../src/shim/bundle-loader.js';
 import { createD1Adapter } from '../src/shim/d1.js';
+import { readBodyCapped, DEFAULT_MAX_BODY_BYTES } from '../src/shim/body.js';
 import { CronRegistry } from '../src/shim/cron.js';
 import { getService } from '../config/services.js';
 
@@ -135,9 +136,19 @@ async function main() {
       const method = (req.method ?? 'GET').toUpperCase();
       let body;
       if (method !== 'GET' && method !== 'HEAD') {
-        const chunks = [];
-        for await (const c of req) chunks.push(c);
-        body = Buffer.concat(chunks);
+        // 请求体上限（防超大 body 撑爆常驻进程内存）；先看 Content-Length，再流式封顶。
+        const read = await readBodyCapped(req, DEFAULT_MAX_BODY_BYTES);
+        if (!read.ok) {
+          if (read.reason === 'too_large') {
+            res.writeHead(413, {
+              'content-type': 'application/json; charset=utf-8',
+              'connection': 'close',
+            });
+            res.end(JSON.stringify({ error: 'payload_too_large', maxBytes: DEFAULT_MAX_BODY_BYTES }));
+          }
+          return;
+        }
+        body = read.body;
       }
 
       const init = { method, headers };

@@ -221,6 +221,47 @@ describe('执行器：唯一的前台执行入口', () => {
     expect(server.receipts.length).toBe(0);
   });
 
+  it('本地暂停 / 边界读不到 → 不 claim 也不签许可（不把动作领成 running）', async () => {
+    const argsHash = hashArgs(actionArgs);
+    const server = fakeServer(argsHash);
+    let claimCalls = 0;
+    const origClaim = server.api.claim;
+    server.api.claim = (async (...args: any[]) => {
+      claimCalls += 1;
+      return (origClaim as any)(...args);
+    }) as any;
+
+    const paused = createAutonomyLifeExecutor({
+      api: server.api,
+      installationId: 'inst-exec',
+      charIds: () => [CHAR],
+      openPort: async () => port,
+      boundaryFor: async () => boundary,
+      localPaused: () => true,
+      now: () => NOW,
+      pending: memoryPending(),
+    });
+    const pausedOutcomes = await paused.runOnce();
+    expect(pausedOutcomes[0]).toMatchObject({ charId: CHAR, claimed: false, result: null, note: 'local_paused' });
+    expect(claimCalls).toBe(0);
+    expect(server.commitCalls).toBe(0);
+    expect(await diaryCount()).toBe(0);
+
+    const noBoundary = createAutonomyLifeExecutor({
+      api: server.api,
+      installationId: 'inst-exec',
+      charIds: () => [CHAR],
+      openPort: async () => port,
+      boundaryFor: async () => null,
+      now: () => NOW,
+      pending: memoryPending(),
+    });
+    const boundaryOutcomes = await noBoundary.runOnce();
+    expect(boundaryOutcomes[0]).toMatchObject({ charId: CHAR, claimed: false, result: null, note: 'boundary_unavailable' });
+    expect(claimCalls).toBe(0);
+    expect(server.commitCalls).toBe(0);
+  });
+
   it('本地库缺失（老版本没 upgrade）→ 不执行、不伪造回执', async () => {
     const argsHash = hashArgs(actionArgs);
     const server = fakeServer(argsHash);

@@ -37,6 +37,13 @@ const DateSettings: React.FC<DateSettingsProps> = ({ char, onBack }) => {
     // 背景字段存的是 blobref 令牌（二进制在 IndexedDB），CSS url() 喂不了令牌，
     // 先在这里解析成能直接用的地址。非令牌值（旧 data: / 外链）原样透传。
     const dateBackgroundUrl = useBlobRefUrl(char.dateBackground);
+    // 阅读样式分享的 current 必须引用稳定：SharePanel 的 [current] 效应会重置预览
+    // 并作废进行中的文件读取；父级高频重渲染（如 DateSession 打字机）下内联新对象
+    // 会让导入草稿每次都被重置。只在相关字段变化时重算。
+    const dateShareCurrent = React.useMemo(
+        () => resolveDateCurrent(char.dateReadingStyle, !!char.dateLightReading),
+        [char.id, char.dateReadingStyle, char.dateLightReading],
+    );
 
     // 文风与叙事（即时生效：system prompt 每次请求重建，存上就影响下一条回复）
     const styleConfig = char.dateStyleConfig || {};
@@ -331,7 +338,7 @@ const DateSettings: React.FC<DateSettingsProps> = ({ char, onBack }) => {
                     <div className="px-4 pb-4">
                         <SharePanel
                             target="date-reading"
-                            current={resolveDateCurrent(char.dateReadingStyle, !!char.dateLightReading)}
+                            current={dateShareCurrent}
                             onApply={(style) => updateCharacter(char.id, { dateReadingStyle: style })}
                         />
                     </div>

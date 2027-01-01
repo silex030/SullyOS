@@ -65,10 +65,22 @@ export const RitualView: React.FC<Props> = ({
       : characters.find((c) => c.id === targetId);
 
   useEffect(() => () => { timers.current.forEach(clearTimeout); timers.current = []; }, []);
-  const later = (ms: number, fn: () => void) => { timers.current.push(window.setTimeout(fn, ms)); };
+  const clearTimers = () => {
+    timers.current.forEach((id) => window.clearTimeout(id));
+    timers.current = [];
+  };
+  const later = (ms: number, fn: () => void): number => {
+    const id = window.setTimeout(() => {
+      timers.current = timers.current.filter((t) => t !== id);
+      fn();
+    }, ms);
+    timers.current.push(id);
+    return id;
+  };
 
   const startShuffle = () => {
     onSkyNavigation?.();
+    clearTimers();
     const picks = drawSpread(CARDS.length, spread.cardCount);
     const resolved: ResolvedDrawn[] = picks.map((p, i) => ({
       card: CARDS[p.cardIndex],
@@ -80,14 +92,21 @@ export const RitualView: React.FC<Props> = ({
     setFlipped(new Array(spread.cardCount).fill(false));
     setRecord(null);
     setPhase('shuffling');
-    later(1900, () => setPhase('dealing'));
+    // 仅当仍处于洗牌阶段才推进，防止旧定时器把界面拉回发牌。
+    later(1900, () => setPhase((p) => (p === 'shuffling' ? 'dealing' : p)));
   };
 
   useEffect(() => {
     if (phase !== 'dealing') return;
-    later(drawn.length * 140 + 700, () => setPhase('revealing'));
+    const id = later(drawn.length * 140 + 700, () => {
+      setPhase((p) => (p === 'dealing' ? 'revealing' : p));
+    });
+    return () => {
+      window.clearTimeout(id);
+      timers.current = timers.current.filter((t) => t !== id);
+    };
     // eslint-disable-next-line react-hooks/exhaustive-deps
-  }, [phase]);
+  }, [phase, drawn.length]);
 
   const flipAll = () => setFlipped(new Array(drawn.length).fill(true));
 
@@ -117,8 +136,7 @@ export const RitualView: React.FC<Props> = ({
 
   const reset = () => {
     onSkyNavigation?.();
-    timers.current.forEach(clearTimeout);
-    timers.current = [];
+    clearTimers();
     setPhase('setup');
     setRecord(null);
   };
@@ -199,7 +217,7 @@ export const RitualView: React.FC<Props> = ({
   // ── shuffling ──
   if (phase === 'shuffling') {
     return (
-      <div className="flex h-[380px] flex-col items-center justify-center" onClick={() => { onSkyNavigation?.(); setPhase('dealing'); }}>
+      <div className="flex h-[380px] flex-col items-center justify-center" onClick={() => { onSkyNavigation?.(); clearTimers(); setPhase('dealing'); }}>
         <div className="relative h-44 w-28">
           <div className="tarot-aura pointer-events-none absolute -inset-12 rounded-full" style={{ background: 'radial-gradient(circle, rgba(201,162,39,0.30) 0%, transparent 70%)' }} />
           {[0, 1, 2, 3, 4].map((i) => (

@@ -103,6 +103,28 @@ describe('/kugou route', () => {
     const res2 = await callKugou('/kugou/lyric', { id: '1', accesskey: 'k' });
     expect(res2.headers.get('X-Sully-Cache')).toBe('HIT');
   });
+
+  it('带 cookie 的缓存按 cookie 哈希分桶：不同账号互不串用，且 key 不含明文 cookie', async () => {
+    const store = stubCaches();
+    stubUpstream(200, JSON.stringify({ status: 1, data: { vip: true } }));
+    const cookieA = 'token=AAAA;userid=1';
+    const cookieB = 'token=BBBB;userid=2';
+
+    const r1 = await callKugou('/kugou/lyric', { id: '1', accesskey: 'k' }, cookieA);
+    const r2 = await callKugou('/kugou/lyric', { id: '1', accesskey: 'k' }, cookieB);
+    expect(r1.headers.get('X-Sully-Cache')).toBe('MISS');
+    expect(r2.headers.get('X-Sully-Cache')).toBe('MISS'); // 另一个账号不能命中 A 的缓存
+
+    const r3 = await callKugou('/kugou/lyric', { id: '1', accesskey: 'k' }, cookieA);
+    expect(r3.headers.get('X-Sully-Cache')).toBe('HIT'); // 同账号仍能命中
+
+    const urls = [...store.keys()];
+    expect(urls.length).toBeGreaterThanOrEqual(2);
+    for (const u of urls) {
+      expect(u).not.toContain('token=AAAA');
+      expect(u).not.toContain('token=BBBB');
+    }
+  });
 });
 
 describe('/kugou 上游错误透传（不吞酷狗真实 errcode）', () => {

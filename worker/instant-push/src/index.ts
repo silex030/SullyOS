@@ -524,20 +524,45 @@ function withSseAntiBufferingHeaders(resp: Response): Response {
  *
  * 没这个头 (旧客户端 / 客户端 CompressionStream 不可用时回退明文) 原样返回, 向后兼容。
  */
-async function decodeGzipRequestBody(request: Request): Promise<Request> {
+export const MAX_DECOMPRESSED_BODY_BYTES = 8 * 1024 * 1024;
+
+async function readStreamCapped(stream: ReadableStream<Uint8Array>, maxBytes: number): Promise<Uint8Array> {
+  const reader = stream.getReader();
+  const chunks: Uint8Array[] = [];
+  let total = 0;
+  for (;;) {
+    const { done, value } = await reader.read();
+    if (done) break;
+    if (!value) continue;
+    total += value.length;
+    if (total > maxBytes) {
+      try { await reader.cancel(); } catch { /* ignore */ }
+      throw new Error('BODY_TOO_LARGE');
+    }
+    chunks.push(value);
+  }
+  const merged = new Uint8Array(total);
+  let offset = 0;
+  for (const c of chunks) { merged.set(c, offset); offset += c.length; }
+  return merged;
+}
+
+export async function decodeGzipRequestBody(request: Request): Promise<Request> {
   if (request.headers.get('x-amsg-request-encoding') !== 'gzip' || !request.body) {
     return request;
   }
-  const decompressed = await new Response(
-    request.body.pipeThrough(new DecompressionStream('gzip')),
-  ).arrayBuffer();
+  // 解压炸弹防护：流式解压并封顶，超限立即取消流并拒绝。
+  const decompressed = await readStreamCapped(
+    request.body.pipeThrough(new DecompressionStream('gzip')) as unknown as ReadableStream<Uint8Array>,
+    MAX_DECOMPRESSED_BODY_BYTES,
+  );
   const headers = new Headers(request.headers);
   headers.delete('x-amsg-request-encoding');
   headers.delete('content-length'); // 解压后长度变了, 删掉让运行时自算
   return new Request(request.url, {
     method: request.method,
     headers,
-    body: decompressed,
+    body: decompressed as unknown as BodyInit,
   });
 }
 
@@ -562,14 +587,18 @@ export default {
     let decodedRequest: Request;
     try {
       decodedRequest = await decodeGzipRequestBody(request);
-    } catch {
-      return new Response(JSON.stringify({ error: 'Failed to decompress request body' }), {
-        status: 400,
-        headers: {
-          ...corsHeaders(request, { extraHeaders: CORS_EXTRA_HEADERS }),
-          'Content-Type': 'application/json',
+    } catch (err) {
+      const tooLarge = err instanceof Error && err.message === 'BODY_TOO_LARGE';
+      return new Response(
+        JSON.stringify({ error: tooLarge ? 'Request body too large after decompression' : 'Failed to decompress request body' }),
+        {
+          status: tooLarge ? 413 : 400,
+          headers: {
+            ...corsHeaders(request, { extraHeaders: CORS_EXTRA_HEADERS }),
+            'Content-Type': 'application/json',
+          },
         },
-      });
+      );
     }
 
     let body: any = null;

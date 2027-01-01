@@ -86,6 +86,36 @@ if [ -z "${VAPID_PUBLIC_KEY:-}" ] || [ -z "${VAPID_PRIVATE_KEY:-}" ]; then
   set -a; source "$ENV_FILE"; set +a
 fi
 
+# ── 4b. 服务令牌（缺才生成；幂等，已有值不动）──────────────────
+# 各服务 token 未配置时 fail-closed 直接拒绝请求（见 .env.example 注释）。
+# 32 字节随机 → 64 位 hex；AMSG_MASTER_KEY 也是 32 字节（64 hex）。
+ensure_env_hex() {
+  local key="$1" bytes="${2:-32}"
+  local cur
+  cur="$(grep -E "^${key}=" "$ENV_FILE" | tail -n 1 | cut -d= -f2- || true)"
+  if [ -n "$(printf '%s' "$cur" | tr -d '[:space:]')" ]; then
+    return 0
+  fi
+  local val
+  val="$(node -e "process.stdout.write(require('node:crypto').randomBytes(${bytes}).toString('hex'))")" || fail "生成 $key 失败"
+  if grep -qE "^${key}=" "$ENV_FILE"; then
+    grep -vE "^${key}=" "$ENV_FILE" > "$ENV_FILE.tmp" || true
+    cat "$ENV_FILE.tmp" > "$ENV_FILE"
+    rm -f "$ENV_FILE.tmp"
+  fi
+  printf '%s=%s\n' "$key" "$val" >> "$ENV_FILE"
+  chmod 600 "$ENV_FILE"
+  log "已生成 $key（写入 $ENV_FILE）"
+}
+
+ensure_env_hex AMSG_MASTER_KEY 32
+ensure_env_hex AMSG_SERVER_TOKEN 32
+ensure_env_hex AMSG_CLIENT_TOKEN 32
+ensure_env_hex CLIENT_TOKEN 32
+ensure_env_hex WAKE_BRIDGE_TOKEN 32
+# 重新 source，确保后续 systemd / 健康检查读到新值
+set -a; source "$ENV_FILE"; set +a
+
 # ── 5. systemd ──────────────────────────────────────────────
 log "写入 systemd 单元 sullyos.service"
 cat > /etc/systemd/system/sullyos.service <<EOF

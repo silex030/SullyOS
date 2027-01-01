@@ -39,7 +39,7 @@ async function seedStore(name: string, records: any[]): Promise<void> {
 beforeEach(async () => {
     // 每条用例都从干净的世界出发：blob 库、本组会写的引用面表、localStorage 全清，
     // 避免上一条用例的令牌 / 引用串味（GC 是全库扫描，残留会直接改变 deleted/kept 计数）
-    for (const s of ['blob_assets', 'characters', 'songs']) {
+    for (const s of ['blob_assets', 'characters', 'songs', 'courses']) {
         await clearStore(s);
     }
     localStorage.clear();
@@ -90,6 +90,23 @@ describe('GC 基础三件', () => {
 
         expect(result).toMatchObject({ deleted: 0, aborted: false });
         expect(await DB.getBlobAsset('img_song_cover_ref')).not.toBeNull();
+    });
+
+    it('EPUB 课程行里的令牌也算引用（courses.rawHtml / coverImageRef 防误删）', async () => {
+        await DB.putBlobAsset('img_epub_cover_ref', tinyBlob());
+        await DB.putBlobAsset('img_epub_inline_ref', tinyBlob());
+        await seedStore('courses', [{
+            id: 'course-epub-1',
+            title: 'EPUB 书',
+            rawHtml: '<p><img src="blobref:img_epub_inline_ref"></p>',
+            coverImageRef: 'blobref:img_epub_cover_ref',
+        }]);
+
+        const result = await runBlobGc({ minAgeMs: 0 });
+
+        expect(result).toMatchObject({ deleted: 0, aborted: false });
+        expect(await DB.getBlobAsset('img_epub_cover_ref')).not.toBeNull();
+        expect(await DB.getBlobAsset('img_epub_inline_ref')).not.toBeNull();
     });
 
     it('被引用留：localStorage 值里的令牌引用足以保住 Blob', async () => {

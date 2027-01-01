@@ -74,11 +74,36 @@ export type RunLocalActionResult =
 export async function runLocalAction(input: RunLocalActionInput): Promise<RunLocalActionResult> {
   const { action } = input;
 
+  /**
+   * 早退拒绝的统一出口。浏览器执行器注入了 report：许可已签发却被本地前置门拒绝时，
+   * 把 failed 回执报给服务端，否则服务端动作会一直卡在 running 直到租约过期。
+   * 只给 deps 的同进程路径不主动改服务端状态——本地前置条件没满足时许可未被消费，
+   * 条件恢复后仍可重试（见 localRunner.test「拒绝不推向终态」约定）。
+   */
+  const earlyFailure = async (code: AutonomyLifeErrorCode, message: string): Promise<RunLocalActionResult> => {
+    if (input.report) {
+      try {
+        await input.report({
+          accountId: input.deps?.accountId ?? 'account',
+          actionId: action.id,
+          installationId: input.installationId,
+          leaseEpoch: action.leaseEpoch,
+          argsHash: action.argsHash,
+          status: 'failed',
+          resultRef: null,
+          errorCode: code,
+          nowMs: input.nowMs,
+        });
+      } catch { /* 回执送不到不影响本地拒绝结果，租约到期兜底 */ }
+    }
+    return { status: 'failed', code, message, effectVerified: false };
+  };
+
   if (!input.port) {
-    return { status: 'failed', code: 'CAPABILITY_UNAVAILABLE', message: 'local_stores_missing', effectVerified: false };
+    return earlyFailure('CAPABILITY_UNAVAILABLE', 'local_stores_missing');
   }
   if (input.localPaused) {
-    return { status: 'failed', code: 'GLOBAL_PAUSED', message: 'local_paused', effectVerified: false };
+    return earlyFailure('GLOBAL_PAUSED', 'local_paused');
   }
 
   // 生效边界现读：调用方传一份旧快照说「允许」不作数。
@@ -86,33 +111,31 @@ export async function runLocalAction(input: RunLocalActionInput): Promise<RunLoc
   try {
     boundary = await input.boundaryFor(action.charId);
   } catch {
-    return { status: 'failed', code: 'CAPABILITY_UNAVAILABLE', message: 'boundary_unavailable', effectVerified: false };
+    return earlyFailure('CAPABILITY_UNAVAILABLE', 'boundary_unavailable');
   }
   const gate = boundaryGate(boundary, action.kind as ActivityKind);
   if (!gate.ok) {
-    return { status: 'failed', code: gate.code, message: gate.code, effectVerified: false };
+    return earlyFailure(gate.code, gate.code);
   }
 
   // 动作行本身的可执行状态：没领到/已终态/已过期都不执行。
   if (action.status !== 'running') {
-    return {
-      status: 'failed',
-      code: action.status === 'unknown' ? 'UNKNOWN_EFFECT' : 'STATE_CONFLICT',
-      message: 'action_not_running',
-      effectVerified: false,
-    };
+    return earlyFailure(
+      action.status === 'unknown' ? 'UNKNOWN_EFFECT' : 'STATE_CONFLICT',
+      'action_not_running',
+    );
   }
   if (action.permitIssuedAt === null) {
-    return { status: 'failed', code: 'STATE_CONFLICT', message: 'action_not_permitted', effectVerified: false };
+    return earlyFailure('STATE_CONFLICT', 'action_not_permitted');
   }
   if (action.permitConsumedAt !== null) {
-    return { status: 'failed', code: 'STATE_CONFLICT', message: 'permit_consumed', effectVerified: false };
+    return earlyFailure('STATE_CONFLICT', 'permit_consumed');
   }
   if (input.nowMs > (action.leaseExpiresAt ?? 0)) {
-    return { status: 'failed', code: 'STATE_CONFLICT', message: 'permit_expired', effectVerified: false };
+    return earlyFailure('STATE_CONFLICT', 'permit_expired');
   }
   if (action.installationId && action.installationId !== input.installationId) {
-    return { status: 'failed', code: 'FORBIDDEN', message: 'device_mismatch', effectVerified: false };
+    return earlyFailure('FORBIDDEN', 'device_mismatch');
   }
 
   // 执行侧第二次强校验：**先用动作里原本的参数**（模型能控制的字段）过封闭 schema，
@@ -128,7 +151,7 @@ export async function runLocalAction(input: RunLocalActionInput): Promise<RunLoc
     requireClassifier: typeof input.classify === 'function',
   });
   if (!prepared.ok) {
-    return { status: 'failed', code: prepared.code, message: prepared.reason, effectVerified: false };
+    return earlyFailure(prepared.code, prepared.reason);
   }
 
   const ctx: ExecuteContext = {
@@ -154,12 +177,12 @@ export async function runLocalAction(input: RunLocalActionInput): Promise<RunLoc
     installationId: input.installationId,
   });
   if (!permitCheck.ok) {
-    return { status: 'failed', code: permitCheck.code, message: permitCheck.reason, effectVerified: false };
+    return earlyFailure(permitCheck.code, permitCheck.reason);
   }
   // 动作行自证：行里的参数必须等于行里登记的 hash（防「只改参数不改 hash」），
   // 且许可签的就是这个 hash（checkExecutionPermit 已重算并比对）。
   if (hashArgs(action.args) !== action.argsHash || signedArgsHash(ctx.args) !== action.argsHash) {
-    return { status: 'failed', code: 'STATE_CONFLICT', message: 'action_args_tampered', effectVerified: false };
+    return earlyFailure('STATE_CONFLICT', 'action_args_tampered');
   }
 
   // 落本地许可：即使这一步成功但事务失败，许可也只会在过期后失效，不会被第二次使用。
@@ -176,7 +199,7 @@ export async function runLocalAction(input: RunLocalActionInput): Promise<RunLoc
     consumedAt: null,
   });
   if (!installed.ok) {
-    return { status: 'failed', code: installed.code, message: installed.reason, effectVerified: false };
+    return earlyFailure(installed.code, installed.reason);
   }
 
   const deps: ExecuteDeps = {

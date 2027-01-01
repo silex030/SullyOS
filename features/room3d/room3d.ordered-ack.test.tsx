@@ -484,4 +484,76 @@ describe('room3d ordered-ack-closeout', () => {
     act(() => root.unmount());
     el.remove();
   });
+
+  it('rapid double save: 第二次使用最新已接纳 rev，不再误报外部冲突', async () => {
+    const storage = memStorage();
+    const mutex = new SharedMemoryMutex();
+    const el = document.createElement('div');
+    document.body.appendChild(el);
+    const root: Root = createRoot(el);
+    renderRoom(el, root, { charId: 'A', storage, mutex });
+    await waitReady(el);
+    await clickSave(el);
+    expect(diskItems(storage, 'A').items).toHaveLength(7);
+
+    clickFirstAdd(el);
+    await flush();
+
+    const btn = Array.from(el.querySelectorAll('button')).find((b) =>
+      (b.textContent ?? '').includes('保存布置'),
+    ) as HTMLButtonElement | undefined;
+    expect(btn).toBeTruthy();
+    act(() => {
+      btn!.click();
+      btn!.click();
+    });
+    await flush();
+    await flush();
+    expect(el.textContent).toContain('已保存，重新打开可恢复');
+    expect(el.textContent).not.toContain('另一处有更新');
+    expect(diskItems(storage, 'A').items).toHaveLength(8);
+
+    act(() => root.unmount());
+    el.remove();
+  });
+
+  it('save 进行中编辑并再次保存：第二次用最新 rev 保留本次编辑，不误报冲突', async () => {
+    const storage = memStorage();
+    const mutex = new SharedMemoryMutex();
+    const el = document.createElement('div');
+    document.body.appendChild(el);
+    const root: Root = createRoot(el);
+    renderRoom(el, root, { charId: 'A', storage, mutex });
+    await waitReady(el);
+    await clickSave(el);
+    expect(diskItems(storage, 'A').items).toHaveLength(7);
+    const beforeX = diskItems(storage, 'A').items[0].pose.x;
+
+    const saveBtn = Array.from(el.querySelectorAll('button')).find((b) =>
+      (b.textContent ?? '').includes('保存布置'),
+    ) as HTMLButtonElement;
+    const moveBtn = Array.from(el.querySelectorAll('button')).find(
+      (b) => b.getAttribute('aria-label') === '右移',
+    ) as HTMLButtonElement;
+    expect(saveBtn).toBeTruthy();
+    expect(moveBtn).toBeTruthy();
+
+    // 同一 tick：保存1 发出 → 移动家具 → 保存2 发出（保存1 的 ack 尚未处理）。
+    act(() => {
+      saveBtn.click();
+      moveBtn.click();
+      saveBtn.click();
+    });
+    await flush();
+    await flush();
+    await flush();
+    expect(el.textContent).toContain('已保存，重新打开可恢复');
+    expect(el.textContent).not.toContain('另一处有更新');
+    const after = diskItems(storage, 'A');
+    expect(after.items).toHaveLength(7);
+    expect(after.items[0].pose.x).toBeGreaterThan(beforeX);
+
+    act(() => root.unmount());
+    el.remove();
+  });
 });

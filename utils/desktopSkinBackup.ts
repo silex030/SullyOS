@@ -8,6 +8,7 @@
 // 图已丢的死令牌不带，恢复端拿到的键要么可解析、要么干脆没有。
 
 import { isBlobRef, getBlobForRef, migrateDataUrlToRef } from './blobRef';
+import { POMODORO_PREFS_LS_KEY } from './pomodoroPrefs';
 
 // 纯字符串偏好键（原样带走）
 const PLAIN_KEYS = [
@@ -19,6 +20,9 @@ const PLAIN_KEYS = [
     'tama_accent_hue', // 旧版单色相偏好（迁移用，带上无害）
 ];
 const BOARD_IMG_KEY = 'tama_board_img'; // 看板 banner 图（blobref 令牌 / data: / http）
+const BOARD_IMG_PREFIX = 'tama_board_img_'; // 按角色键：tama_board_img_${charId}
+const BOARD_FG_PREFIX = 'tama_board_fg_';  // 按角色看板文字色：tama_board_fg_${charId}
+const FAKE_CAMERA_IMAGE_KEY = 'sully-call-fake-camera-image-v1'; // 通话假摄像头静态画面（blobref）
 
 /**
  * 导出：读齐本机偏好。
@@ -60,4 +64,87 @@ export async function importDesktopSkinLocal(rec?: Record<string, string> | null
             localStorage.setItem(BOARD_IMG_KEY, stored);
         }
     } catch { /* 写盘失败无妨，用默认皮肤 */ }
+}
+
+/**
+ * 导出设备本地图片/偏好指针（FullBackupData.deviceLocalPrefs）：
+ *  - 按角色键的看板图 / 文字色 tama_board_img_<charId> / tama_board_fg_<charId>
+ *  - 通话假摄像头静态画面 sully-call-fake-camera-image-v1
+ *  - 番茄钟外观与消息偏好 pomodoro_prefs_v1（含 bgImage blobref）
+ * 这些是后来才改成按角色/新键保存的 localStorage 值，旧 desktopSkinLocal 只认全局键。
+ * includeImage=false（text_only）时不带图片指针：看板图与假摄像头跳过，番茄钟剥掉 bgImage。
+ * blobref 死令牌不带走（与旧看板图同口径）。
+ */
+export async function exportDeviceLocalPrefs(includeImage = true): Promise<Record<string, string> | undefined> {
+    const rec: Record<string, string> = {};
+    try {
+        for (let i = 0; i < localStorage.length; i++) {
+            const key = localStorage.key(i);
+            if (!key) continue;
+            if (key.startsWith(BOARD_FG_PREFIX)) {
+                if (key.length === BOARD_FG_PREFIX.length) continue;
+                const v = localStorage.getItem(key);
+                if (v !== null) rec[key] = v;
+                continue;
+            }
+            if (key.startsWith(BOARD_IMG_PREFIX)) {
+                if (!includeImage || key.length === BOARD_IMG_PREFIX.length) continue;
+                const v = localStorage.getItem(key);
+                if (!v) continue;
+                if (isBlobRef(v)) {
+                    if (await getBlobForRef(v)) rec[key] = v;
+                } else {
+                    rec[key] = v;
+                }
+            }
+        }
+        if (includeImage) {
+            const fakeCam = localStorage.getItem(FAKE_CAMERA_IMAGE_KEY);
+            if (fakeCam && (!isBlobRef(fakeCam) || await getBlobForRef(fakeCam))) {
+                rec[FAKE_CAMERA_IMAGE_KEY] = fakeCam;
+            }
+        }
+        const pomoRaw = localStorage.getItem(POMODORO_PREFS_LS_KEY);
+        if (pomoRaw) {
+            if (includeImage) {
+                rec[POMODORO_PREFS_LS_KEY] = pomoRaw;
+            } else {
+                try {
+                    const parsed = JSON.parse(pomoRaw);
+                    if (parsed && typeof parsed === 'object' && !Array.isArray(parsed)) {
+                        delete parsed.bgImage;
+                        rec[POMODORO_PREFS_LS_KEY] = JSON.stringify(parsed);
+                    } else {
+                        rec[POMODORO_PREFS_LS_KEY] = pomoRaw;
+                    }
+                } catch {
+                    rec[POMODORO_PREFS_LS_KEY] = pomoRaw;
+                }
+            }
+        }
+    } catch { /* 私密模式等读盘失败：能带多少带多少 */ }
+    return Object.keys(rec).length > 0 ? rec : undefined;
+}
+
+const isAllowedDevicePrefKey = (key: string): boolean => {
+    if (key === FAKE_CAMERA_IMAGE_KEY || key === POMODORO_PREFS_LS_KEY) return true;
+    if (key.startsWith(BOARD_FG_PREFIX)) return key.length > BOARD_FG_PREFIX.length;
+    if (key.startsWith(BOARD_IMG_PREFIX)) return key.length > BOARD_IMG_PREFIX.length;
+    return false;
+};
+
+/** 导入设备本地偏好；旧备份无此字段时不调用 / 传空即不动本机任何键。 */
+export async function importDeviceLocalPrefs(rec?: Record<string, string> | null): Promise<void> {
+    if (!rec || typeof rec !== 'object' || Array.isArray(rec)) return;
+    try {
+        for (const [key, value] of Object.entries(rec)) {
+            if (typeof value !== 'string' || !isAllowedDevicePrefKey(key)) continue;
+            if (key.startsWith(BOARD_IMG_PREFIX) || key === FAKE_CAMERA_IMAGE_KEY) {
+                const stored = value.startsWith('data:') ? await migrateDataUrlToRef(value) : value;
+                localStorage.setItem(key, stored);
+            } else {
+                localStorage.setItem(key, value);
+            }
+        }
+    } catch { /* 写盘失败无妨，用默认偏好 */ }
 }

@@ -31,33 +31,40 @@ const StatusBar: React.FC = () => {
   const acnh = theme.skin === 'animalcrossing'; // 动森彩蛋：电量条用叶绿色
 
   useEffect(() => {
+    let cancelled = false;
+    let battery: BatteryManager | null = null;
+    let updateBattery: (() => void) | null = null;
+
     const initBattery = async () => {
       const nav = navigator as NavigatorWithBattery;
-      if (nav.getBattery) {
-        try {
-          const battery = await nav.getBattery();
-          
-          const updateBattery = () => {
-            setBatteryLevel(Math.round(battery.level * 100));
-            setIsCharging(battery.charging);
-          };
+      if (!nav.getBattery) return;
+      try {
+        const b = await nav.getBattery();
+        if (cancelled) return;
 
-          updateBattery();
-          
-          battery.addEventListener('levelchange', updateBattery);
-          battery.addEventListener('chargingchange', updateBattery);
+        updateBattery = () => {
+          setBatteryLevel(Math.round(b.level * 100));
+          setIsCharging(b.charging);
+        };
 
-          return () => {
-            battery.removeEventListener('levelchange', updateBattery);
-            battery.removeEventListener('chargingchange', updateBattery);
-          };
-        } catch (e) {
-          console.error("Battery API failed", e);
-        }
+        battery = b;
+        updateBattery();
+        b.addEventListener('levelchange', updateBattery);
+        b.addEventListener('chargingchange', updateBattery);
+      } catch (e) {
+        if (!cancelled) console.error("Battery API failed", e);
       }
     };
 
     initBattery();
+
+    return () => {
+      cancelled = true;
+      if (battery && updateBattery) {
+        battery.removeEventListener('levelchange', updateBattery);
+        battery.removeEventListener('chargingchange', updateBattery);
+      }
+    };
   }, []);
 
   const hasError = systemLogs.length > 0;

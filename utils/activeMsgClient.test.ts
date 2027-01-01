@@ -41,7 +41,8 @@ vi.mock('./keepAlive', () => ({
 import {
   ActiveMsgClient, buildFirePack, clearNamespaceValuesOrThrow, compareRemotePushSubscription,
   describeInstantChatFailure, dropStaleSubscription, maybeGzipRequestBody, putClientStateOrThrow,
-  readAmsgFailKind, readGoogleToolPackSegment, toRemoteAvatarUrl,
+  readAmsgFailKind, readGoogleToolPackSegment, toRemoteAvatarUrl, withTimeoutSignal,
+  ACTIVE_MSG_REQUEST_TIMEOUT_MS,
 } from './activeMsgClient';
 import {
   AMSG_FIRE_PACK_KEY,
@@ -2286,5 +2287,34 @@ describe('scheduleCharacterTask 上云的 tool_pack 带 google（W2 接线）', 
   it('本机没开 → 上云 tool_pack 不带 google（worker 照旧 fail-closed）', async () => {
     await schedule();
     expect('google' in (await toolPackOf())).toBe(false);
+  });
+});
+
+describe('withTimeoutSignal（fetchWithAuthRaw 默认超时）', () => {
+  it('默认 30s', () => {
+    expect(ACTIVE_MSG_REQUEST_TIMEOUT_MS).toBe(30_000);
+  });
+
+  it('超时触发 aborted 且 reason.name=TimeoutError', async () => {
+    const { signal, cleanup } = withTimeoutSignal(undefined, 20);
+    expect(signal.aborted).toBe(false);
+    await vi.advanceTimersByTimeAsync(40);
+    expect(signal.aborted).toBe(true);
+    expect((signal.reason as Error).name).toBe('TimeoutError');
+    cleanup();
+  });
+
+  it('调用方 signal 中止时合并触发；已中止的立即生效', () => {
+    const caller = new AbortController();
+    const { signal, cleanup } = withTimeoutSignal(caller.signal, 10000);
+    caller.abort(new Error('user cancel'));
+    expect(signal.aborted).toBe(true);
+    cleanup();
+
+    const already = new AbortController();
+    already.abort();
+    const merged = withTimeoutSignal(already.signal, 10000);
+    expect(merged.signal.aborted).toBe(true);
+    merged.cleanup();
   });
 });

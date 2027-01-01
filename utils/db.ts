@@ -23,7 +23,7 @@ import { exportMcdLocal, importMcdLocal } from './mcdMcpClient';
 import { exportMcpLocal, importMcpLocal } from './mcpClient';
 import { exportAmsg2GlobalConfig, importAmsg2GlobalConfig } from './activeMsgStore';
 import { exportWorldHomeLocal, importWorldHomeLocal } from './worldHome/localBackup';
-import { exportDesktopSkinLocal, importDesktopSkinLocal } from './desktopSkinBackup';
+import { exportDesktopSkinLocal, importDesktopSkinLocal, exportDeviceLocalPrefs, importDeviceLocalPrefs } from './desktopSkinBackup';
 // t_40feeeaa round3（协调授权 appearance-final-repair-scope.md）：
 // DB.importFullData 入口的角色 dateReadingStyle 纯预检；不改 schema/通用 clearAndAdd。
 import { assertNoIllegalDateReadingStyle } from '../features/appearance-sharing/importGuard';
@@ -582,6 +582,13 @@ const normalizeWorldRelationships = (world: WorldProfile): WorldProfile => {
     return { ...world, relationships: out };
 };
 
+const awaitTransaction = (tx: IDBTransaction, label: string): Promise<void> =>
+  new Promise<void>((resolve, reject) => {
+    tx.oncomplete = () => resolve();
+    tx.onerror = () => reject(tx.error || new Error(`${label} transaction failed`));
+    tx.onabort = () => reject(tx.error || new Error(`${label} transaction aborted`));
+  });
+
 export const DB = {
   deleteDB: async (): Promise<void> => {
       // 删库前先关掉单例连接, 否则这条还开着的连接会 block 掉 deleteDatabase。
@@ -1053,9 +1060,7 @@ export const DB = {
       const transaction = db.transaction(STORE_MESSAGES, 'readwrite');
       const store = transaction.objectStore(STORE_MESSAGES);
       ids.forEach(id => store.delete(id));
-      return new Promise((resolve) => {
-          transaction.oncomplete = () => resolve();
-      });
+      await awaitTransaction(transaction, 'deleteMessages');
   },
 
   clearMessages: async (charId: string): Promise<void> => {
@@ -2839,6 +2844,7 @@ export const DB = {
       const db = await openDB();
       const transaction = db.transaction(STORE_VR_MUSIC, 'readwrite');
       transaction.objectStore(STORE_VR_MUSIC).put({ ...state, id: 'state' });
+      await awaitTransaction(transaction, 'saveVRMusicRoom');
   },
 
   // --- 留言簿共享状态（单例 id='board'） ---
@@ -2859,6 +2865,7 @@ export const DB = {
       // 不限存储条数：留言墙已支持每 50 条翻页，旧留言全部保留可翻看
       const messages = state.messages || [];
       transaction.objectStore(STORE_VR_GUESTBOOK).put({ ...state, id: 'board', messages });
+      await awaitTransaction(transaction, 'saveVRGuestbook');
   },
 
   clearVRGuestbook: async (): Promise<void> => {
@@ -2866,6 +2873,7 @@ export const DB = {
       if (!db.objectStoreNames.contains(STORE_VR_GUESTBOOK)) return;
       const transaction = db.transaction(STORE_VR_GUESTBOOK, 'readwrite');
       transaction.objectStore(STORE_VR_GUESTBOOK).put({ id: 'board', messages: [], updatedAt: Date.now() });
+      await awaitTransaction(transaction, 'clearVRGuestbook');
   },
 
   // --- 剧院·投稿剧本库 ---
@@ -2880,11 +2888,15 @@ export const DB = {
   },
   saveVRScript: async (script: VRScript): Promise<void> => {
       const db = await openDB();
-      db.transaction(STORE_VR_SCRIPTS, 'readwrite').objectStore(STORE_VR_SCRIPTS).put(script);
+      const tx = db.transaction(STORE_VR_SCRIPTS, 'readwrite');
+      tx.objectStore(STORE_VR_SCRIPTS).put(script);
+      await awaitTransaction(tx, 'saveVRScript');
   },
   deleteVRScript: async (id: string): Promise<void> => {
       const db = await openDB();
-      db.transaction(STORE_VR_SCRIPTS, 'readwrite').objectStore(STORE_VR_SCRIPTS).delete(id);
+      const tx = db.transaction(STORE_VR_SCRIPTS, 'readwrite');
+      tx.objectStore(STORE_VR_SCRIPTS).delete(id);
+      await awaitTransaction(tx, 'deleteVRScript');
   },
 
   // --- 剧院·历史舞台剧 ---
@@ -2899,11 +2911,15 @@ export const DB = {
   },
   saveVRStagedPlay: async (play: VRStagedPlay): Promise<void> => {
       const db = await openDB();
-      db.transaction(STORE_VR_PLAYS, 'readwrite').objectStore(STORE_VR_PLAYS).put(play);
+      const tx = db.transaction(STORE_VR_PLAYS, 'readwrite');
+      tx.objectStore(STORE_VR_PLAYS).put(play);
+      await awaitTransaction(tx, 'saveVRStagedPlay');
   },
   deleteVRStagedPlay: async (id: string): Promise<void> => {
       const db = await openDB();
-      db.transaction(STORE_VR_PLAYS, 'readwrite').objectStore(STORE_VR_PLAYS).delete(id);
+      const tx = db.transaction(STORE_VR_PLAYS, 'readwrite');
+      tx.objectStore(STORE_VR_PLAYS).delete(id);
+      await awaitTransaction(tx, 'deleteVRStagedPlay');
   },
 
   // --- 剧院·用户自定义写作风格预设 ---
@@ -2918,11 +2934,15 @@ export const DB = {
   },
   saveVRPreset: async (preset: { key: string; name: string; prompt: string; blurb?: string }): Promise<void> => {
       const db = await openDB();
-      db.transaction(STORE_VR_PRESETS, 'readwrite').objectStore(STORE_VR_PRESETS).put(preset);
+      const tx = db.transaction(STORE_VR_PRESETS, 'readwrite');
+      tx.objectStore(STORE_VR_PRESETS).put(preset);
+      await awaitTransaction(tx, 'saveVRPreset');
   },
   deleteVRPreset: async (key: string): Promise<void> => {
       const db = await openDB();
-      db.transaction(STORE_VR_PRESETS, 'readwrite').objectStore(STORE_VR_PRESETS).delete(key);
+      const tx = db.transaction(STORE_VR_PRESETS, 'readwrite');
+      tx.objectStore(STORE_VR_PRESETS).delete(key);
+      await awaitTransaction(tx, 'deleteVRPreset');
   },
 
   // --- 邮局信件 ---
@@ -2941,6 +2961,7 @@ export const DB = {
       const db = await openDB();
       const transaction = db.transaction(STORE_VR_LETTERS, 'readwrite');
       transaction.objectStore(STORE_VR_LETTERS).put(letter);
+      await awaitTransaction(transaction, 'saveVRLetter');
   },
 
   saveVRLetters: async (letters: VRLetter[]): Promise<void> => {
@@ -2949,16 +2970,14 @@ export const DB = {
       const transaction = db.transaction(STORE_VR_LETTERS, 'readwrite');
       const store = transaction.objectStore(STORE_VR_LETTERS);
       for (const l of letters) store.put(l);
-      return new Promise((resolve, reject) => {
-          transaction.oncomplete = () => resolve();
-          transaction.onerror = () => reject(transaction.error);
-      });
+      await awaitTransaction(transaction, 'saveVRLetters');
   },
 
   deleteVRLetter: async (id: string): Promise<void> => {
       const db = await openDB();
       const transaction = db.transaction(STORE_VR_LETTERS, 'readwrite');
       transaction.objectStore(STORE_VR_LETTERS).delete(id);
+      await awaitTransaction(transaction, 'deleteVRLetter');
   },
 
   // --- 家园（世界定义 + 演绎历史）---
@@ -3049,6 +3068,7 @@ export const DB = {
       const db = await openDB();
       const tx = db.transaction(STORE_VR_SETTINGS, 'readwrite');
       tx.objectStore(STORE_VR_SETTINGS).put({ id: 'api', config: config ?? null });
+      await awaitTransaction(tx, 'saveVRApiConfig');
   },
 
   getVRApiLog: async (): Promise<any[]> => {
@@ -3066,6 +3086,7 @@ export const DB = {
       const db = await openDB();
       const tx = db.transaction(STORE_VR_SETTINGS, 'readwrite');
       tx.objectStore(STORE_VR_SETTINGS).put({ id: 'apilog', entries: (entries || []).slice(0, 120) });
+      await awaitTransaction(tx, 'setVRApiLog');
   },
 
   appendVRApiLog: async (entry: any): Promise<void> => {
@@ -3080,12 +3101,14 @@ export const DB = {
       cur.unshift(entry);
       const tx = db.transaction(STORE_VR_SETTINGS, 'readwrite');
       tx.objectStore(STORE_VR_SETTINGS).put({ id: 'apilog', entries: cur.slice(0, 120) });
+      await awaitTransaction(tx, 'appendVRApiLog');
   },
 
   clearVRApiLog: async (): Promise<void> => {
       const db = await openDB();
       const tx = db.transaction(STORE_VR_SETTINGS, 'readwrite');
       tx.objectStore(STORE_VR_SETTINGS).put({ id: 'apilog', entries: [] });
+      await awaitTransaction(tx, 'clearVRApiLog');
   },
 
   // --- 全局 API 调用记录（api_call_log 单例 store，id='log'）---
@@ -3218,6 +3241,7 @@ export const DB = {
       const db = await openDB();
       const tx = db.transaction(STORE_VR_SETTINGS, 'readwrite');
       tx.objectStore(STORE_VR_SETTINGS).put(record);
+      await awaitTransaction(tx, 'saveVRSettingRecord');
   },
 
   // --- BANK / PET APP LOGIC ---
@@ -3422,7 +3446,9 @@ export const DB = {
           const store = transaction.objectStore(storeName);
           const request = store.getAll();
           request.onsuccess = () => resolve(request.result || []);
-          request.onerror = () => reject(request.error);
+          request.onerror = () => reject(request.error || transaction.error || new Error(`getRawStoreData ${storeName} failed`));
+          transaction.onerror = () => reject(transaction.error || new Error(`getRawStoreData ${storeName} transaction failed`));
+          transaction.onabort = () => reject(transaction.error || new Error(`getRawStoreData ${storeName} transaction aborted`));
       });
   },
 
@@ -3534,11 +3560,13 @@ export const DB = {
               req.onsuccess = () => resolve(req.result || []);
               // 读失败必须 reject、中止导出：resolve([]) 会把坏备份伪装成空表，
               // 再导入时 clearAndAdd 会清空好表（坏备份比没备份更危险）。
-              req.onerror = () => reject(req.error || new Error(`export read failed: ${storeName}`));
+              req.onerror = () => reject(req.error || tx.error || new Error(`export read failed: ${storeName}`));
+              tx.onerror = () => reject(tx.error || new Error(`export transaction failed: ${storeName}`));
+              tx.onabort = () => reject(tx.error || new Error(`export transaction aborted: ${storeName}`));
           });
       };
 
-      const [characters, characterGroups, messages, themes, emojis, emojiCategories, assets, galleryImages, userProfiles, diaries, tasks, anniversaries, roomTodos, roomNotes, groups, journalStickers, socialPosts, courses, games, worldbooks, storyTheaters, storyTheaterPresets, storyTheaterMasks, novels, bankTx, bankData, xhsActivities, xhsOwnedPosts, xhsStockImages, songs, quizzes, tarotReadings, shoppingOrders, guidebookSessions, scheduledMessages, lifeSimStates, handbooks, trackers, trackerEntries, hotNewsSnapshots, vrNovels, vrAnnotations, customCreatorParts, vrMusic, vrGuestbook, vrScripts, vrStagedPlays, vrPresets, vrLetters, vrSettings, worlds, worldEpisodes, lifeRecords, medPlans, lifeRecordSettings, promptPresets, airpEvents, airpWorlds, autonomousOutbox, autonomousHeartbeats, autonomyWorkflowPlans] = await Promise.all([
+      const [characters, characterGroups, messages, themes, emojis, emojiCategories, assets, galleryImages, userProfiles, diaries, tasks, anniversaries, roomTodos, roomNotes, groups, journalStickers, socialPosts, courses, games, worldbooks, storyTheaters, storyTheaterPresets, storyTheaterMasks, novels, bankTx, bankData, xhsActivities, xhsOwnedPosts, xhsStockImages, songs, quizzes, tarotReadings, shoppingOrders, guidebookSessions, scheduledMessages, lifeSimStates, handbooks, trackers, trackerEntries, hotNewsSnapshots, vrNovels, vrAnnotations, customCreatorParts, vrMusic, vrGuestbook, vrScripts, vrStagedPlays, vrPresets, vrLetters, vrSettings, worlds, worldEpisodes, lifeRecords, medPlans, lifeRecordSettings, promptPresets, presetPacks, activePresetPackRows, presetRegexes, airpEvents, airpWorlds, autonomousOutbox, autonomousHeartbeats, autonomyWorkflowPlans] = await Promise.all([
           getAllFromStore(STORE_CHARACTERS),
           getAllFromStore(STORE_CHAR_GROUPS),
           getAllFromStore(STORE_MESSAGES),
@@ -3595,6 +3623,9 @@ export const DB = {
           getAllFromStore(STORE_MED_PLANS),
           getAllFromStore(STORE_LIFE_SETTINGS),
           getAllFromStore(STORE_PROMPT_PRESETS),
+          getAllFromStore(STORE_PRESET_PACKS),
+          getAllFromStore(STORE_PRESET_PACK_ACTIVE),
+          getAllFromStore(STORE_PRESET_REGEXES),
           getAllFromStore(STORE_AIRP_EVENTS),
           getAllFromStore(STORE_AIRP_WORLD),
           getAllFromStore(STORE_AUTONOMOUS_OUTBOX),
@@ -3634,6 +3665,9 @@ export const DB = {
           medPlans,
           lifeRecordSettings,
           promptPresets,
+          presetPacks,
+          activePresetPackId: activePresetPackRows[0]?.packId,
+          presetRegexes,
           hotNewsSnapshots,
           vrNovels,
           vrAnnotations,
@@ -3660,6 +3694,7 @@ export const DB = {
           mcpLocal: exportMcpLocal(),             // 通用 MCP 服务器配置（存 localStorage）
           amsg2GlobalConfig: await exportAmsg2GlobalConfig(options), // 主动消息 2.0 全局配置（存独立的 ActiveMsg 库；后端连接默认不带走）
           desktopSkinLocal: await exportDesktopSkinLocal(), // 桌面皮肤：界面配色 + 看板 banner（看板图令牌解析为 data URL）
+          deviceLocalPrefs: await exportDeviceLocalPrefs(), // 设备本地图片/偏好指针（按角色看板图、假摄像头、番茄钟）
       };
   },
 
@@ -3713,6 +3748,9 @@ export const DB = {
           'room_plates', 'digest_reports',
           'memory_batches', 'pixel_home_assets', 'pixel_home_layouts',
           STORE_PROMPT_PRESETS, // v72 提示词段落预设（Preset App）—— importFullData 侧白名单
+          STORE_PRESET_PACKS, // v78 预设套组 —— importFullData 侧白名单
+          STORE_PRESET_PACK_ACTIVE, // v78 当前预设套组指针（单例）—— importFullData 侧白名单
+          STORE_PRESET_REGEXES, // v78 正则脚本套件 —— importFullData 侧白名单
           STORE_SHOPPING_ORDERS, // v73 购物订单（Shopping App）
           STORE_AIRP_EVENTS, // v75 AIRP 世界事件流 —— importFullData 侧白名单
           STORE_AIRP_WORLD, // v76 AIRP 世界事实/知识（物化缓存）—— importFullData 侧白名单
@@ -3804,6 +3842,9 @@ export const DB = {
           data.medPlans !== undefined,
           data.lifeRecordSettings !== undefined,
           data.promptPresets !== undefined,
+          data.presetPacks !== undefined,
+          data.activePresetPackId !== undefined,
+          data.presetRegexes !== undefined,
           data.hotNewsSnapshots !== undefined,
           data.vrNovels !== undefined,
           data.vrAnnotations !== undefined,
@@ -3827,6 +3868,8 @@ export const DB = {
           (data as any).mcdLocal !== undefined,
           data.pixelHomeAssets !== undefined,
           data.pixelHomeLayouts !== undefined,
+          (data as any).desktopSkinLocal !== undefined,
+          (data as any).deviceLocalPrefs !== undefined,
           data.userProfile !== undefined,
           data.bankState !== undefined || data.bankDollhouse !== undefined,
       ];
@@ -3902,6 +3945,32 @@ export const DB = {
           }
       };
 
+      const assertValidStoreItems = (
+          storeName: string,
+          items: unknown,
+          label: string,
+      ): any[] => {
+          if (!Array.isArray(items)) {
+              throw new Error(`导入 ${label} 失败：备份字段不是数组，已中止（本地数据未改动）。`);
+          }
+          const keyPath = db.transaction(storeName, 'readonly').objectStore(storeName).keyPath;
+          const keyFields = keyPath == null ? [] : (Array.isArray(keyPath) ? keyPath : [keyPath]);
+          for (let i = 0; i < items.length; i++) {
+              const item = items[i];
+              if (item === undefined || item === null) continue;
+              if (typeof item !== 'object' || Array.isArray(item)) {
+                  throw new Error(`导入 ${label} 失败：第 ${i + 1} 条不是对象，已中止（本地数据未改动）。`);
+              }
+              for (const field of keyFields) {
+                  const keyValue = (item as Record<string, unknown>)[String(field)];
+                  if (keyValue === undefined || keyValue === null) {
+                      throw new Error(`导入 ${label} 失败：第 ${i + 1} 条缺少主键字段 ${String(field)}，已中止（本地数据未改动）。`);
+                  }
+              }
+          }
+          return items as any[];
+      };
+
       const clearAndAdd = async (
           storeName: string,
           items: any[] | undefined | null,
@@ -3909,8 +3978,32 @@ export const DB = {
           restoreAssets = true
       ) => {
           if (!hasStore(storeName) || items === undefined || items === null) return;
-          await clearStore(storeName);
-          await putItems(storeName, items, label, restoreAssets);
+          // 清空前预先校验整批数据：非数组 / 条目不是对象 / 缺主键都直接抛错，旧数据一条不动。
+          const validItems = assertValidStoreItems(storeName, items, label);
+          if (validItems.length === 0) {
+              await clearStore(storeName);
+              return;
+          }
+          const CHUNK_SIZE = 50;
+          const total = validItems.length;
+          // beforeWrite（资产还原）是异步的，先在事务外跑完；之后「清空 + 全量写入」
+          // 放进同一个 readwrite 事务：任何一条 put 失败都会 abort 回滚，不会留下半张表。
+          for (let i = 0; i < total; i += CHUNK_SIZE) {
+              const end = Math.min(i + CHUNK_SIZE, total);
+              const chunk = validItems.slice(i, end).filter(Boolean);
+              if (chunk.length > 0) await beforeWrite(chunk, label, restoreAssets);
+              report(label, 'items', end, total);
+              if (end < total) await new Promise<void>(resolve => setTimeout(resolve, 0));
+          }
+          await withStore(storeName, store => {
+              store.clear();
+              for (const item of validItems) {
+                  if (item) store.put(item);
+              }
+          });
+          for (let j = 0; j < total; j++) {
+              (validItems as any[])[j] = undefined;
+          }
       };
 
       const mergeStore = async (
@@ -3986,9 +4079,11 @@ export const DB = {
           if (!hasStore(STORE_MESSAGES)) return;
           const isPatchMode = !hasCharacterBackup;
           if (!isPatchMode) {
-              await clearStore(STORE_MESSAGES);
+              // 与其它全量 store 同口径：先校验再单事务清空+写入，坏包不会清掉旧聊天记录。
+              await clearAndAdd(STORE_MESSAGES, data.messages || [], '聊天记录', true);
+          } else {
+              await putItems(STORE_MESSAGES, data.messages || [], '聊天记录', true);
           }
-          await putItems(STORE_MESSAGES, data.messages || [], '聊天记录', true);
           data.messages = undefined as any;
       }, data.messages?.length || 0);
 
@@ -4022,19 +4117,19 @@ export const DB = {
           data.diaries = undefined as any;
       }, data.diaries?.length || 0);
       await runSection('任务', data.tasks !== undefined, async () => {
-          await clearAndAdd(STORE_TASKS, data.tasks, '任务', false);
+          await clearAndAdd(STORE_TASKS, data.tasks, '任务', true);
           data.tasks = undefined as any;
       }, data.tasks?.length || 0);
       await runSection('纪念日', data.anniversaries !== undefined, async () => {
-          await clearAndAdd(STORE_ANNIVERSARIES, data.anniversaries, '纪念日', false);
+          await clearAndAdd(STORE_ANNIVERSARIES, data.anniversaries, '纪念日', true);
           data.anniversaries = undefined as any;
       }, data.anniversaries?.length || 0);
       await runSection('房间待办', data.roomTodos !== undefined, async () => {
-          await clearAndAdd(STORE_ROOM_TODOS, data.roomTodos, '房间待办', false);
+          await clearAndAdd(STORE_ROOM_TODOS, data.roomTodos, '房间待办', true);
           data.roomTodos = undefined as any;
       }, data.roomTodos?.length || 0);
       await runSection('房间便签', data.roomNotes !== undefined, async () => {
-          await clearAndAdd(STORE_ROOM_NOTES, data.roomNotes, '房间便签', false);
+          await clearAndAdd(STORE_ROOM_NOTES, data.roomNotes, '房间便签', true);
           data.roomNotes = undefined as any;
       }, data.roomNotes?.length || 0);
       await runSection('群聊资料', data.groups !== undefined, async () => {
@@ -4046,15 +4141,17 @@ export const DB = {
           data.socialPosts = undefined as any;
       }, data.socialPosts?.length || 0);
       await runSection('学习课程', data.courses !== undefined, async () => {
-          await clearAndAdd(STORE_COURSES, data.courses, '学习课程', false);
+          // restoreAssets=true：导出端不在 noImageStores 的 store 会把 data:image 抽成
+          // assets/* 路径；导入必须经 beforeWrite 还原，否则图变成死链（EPUB 内嵌图同理）。
+          await clearAndAdd(STORE_COURSES, data.courses, '学习课程', true);
           data.courses = undefined as any;
       }, data.courses?.length || 0);
       await runSection('游戏记录', data.games !== undefined, async () => {
-          await clearAndAdd(STORE_GAMES, data.games, '游戏记录', false);
+          await clearAndAdd(STORE_GAMES, data.games, '游戏记录', true);
           data.games = undefined as any;
       }, data.games?.length || 0);
       await runSection('世界书', data.worldbooks !== undefined, async () => {
-          await clearAndAdd(STORE_WORLDBOOKS, data.worldbooks, '世界书', false);
+          await clearAndAdd(STORE_WORLDBOOKS, data.worldbooks, '世界书', true);
           data.worldbooks = undefined as any;
       }, data.worldbooks?.length || 0);
       await runSection('剧情剧场', data.storyTheaters !== undefined, async () => {
@@ -4070,15 +4167,15 @@ export const DB = {
           data.storyTheaterMasks = undefined as any;
       }, data.storyTheaterMasks?.length || 0);
       await runSection('小说', data.novels !== undefined, async () => {
-          await clearAndAdd(STORE_NOVELS, data.novels, '小说', false);
+          await clearAndAdd(STORE_NOVELS, data.novels, '小说', true);
           data.novels = undefined as any;
       }, data.novels?.length || 0);
       await runSection('彼方小说库', data.vrNovels !== undefined, async () => {
-          await clearAndAdd(STORE_VR_NOVELS, data.vrNovels, '彼方小说库', false);
+          await clearAndAdd(STORE_VR_NOVELS, data.vrNovels, '彼方小说库', true);
           data.vrNovels = undefined as any;
       }, data.vrNovels?.length || 0);
       await runSection('彼方批注', data.vrAnnotations !== undefined, async () => {
-          await clearAndAdd(STORE_VR_ANNOTATIONS, data.vrAnnotations, '彼方批注', false);
+          await clearAndAdd(STORE_VR_ANNOTATIONS, data.vrAnnotations, '彼方批注', true);
           data.vrAnnotations = undefined as any;
       }, data.vrAnnotations?.length || 0);
       await runSection('捏脸自定义部件', data.customCreatorParts !== undefined, async () => {
@@ -4088,7 +4185,10 @@ export const DB = {
           data.customCreatorParts = undefined as any;
       }, data.customCreatorParts?.length || 0);
       await runSection('听歌房', data.vrMusicRoom !== undefined, async () => {
-          if (hasStore(STORE_VR_MUSIC) && data.vrMusicRoom) await DB.saveVRMusicRoom(data.vrMusicRoom);
+          if (hasStore(STORE_VR_MUSIC) && data.vrMusicRoom) {
+              await beforeWrite(data.vrMusicRoom, '听歌房', true);
+              await DB.saveVRMusicRoom(data.vrMusicRoom);
+          }
           data.vrMusicRoom = undefined as any;
       }, 1);
       await runSection('留言簿', data.vrGuestbook !== undefined, async () => {
@@ -4100,7 +4200,11 @@ export const DB = {
           data.vrScripts = undefined as any;
       }, data.vrScripts?.length || 0);
       await runSection('历史舞台剧', data.vrStagedPlays !== undefined, async () => {
-          if (hasStore(STORE_VR_PLAYS) && Array.isArray(data.vrStagedPlays)) for (const p of data.vrStagedPlays) await DB.saveVRStagedPlay(p);
+          if (hasStore(STORE_VR_PLAYS) && Array.isArray(data.vrStagedPlays)) {
+              // 演员 NPC 的 npcChibi 是 data:image，media/full 导出会被抽成 assets/* 路径。
+              await beforeWrite(data.vrStagedPlays, '历史舞台剧', true);
+              for (const p of data.vrStagedPlays) await DB.saveVRStagedPlay(p);
+          }
           data.vrStagedPlays = undefined as any;
       }, data.vrStagedPlays?.length || 0);
       await runSection('剧院预设', (data as any).vrPresets !== undefined, async () => {
@@ -4108,7 +4212,7 @@ export const DB = {
           (data as any).vrPresets = undefined as any;
       }, (data as any).vrPresets?.length || 0);
       await runSection('邮局信件', data.vrLetters !== undefined, async () => {
-          await clearAndAdd(STORE_VR_LETTERS, data.vrLetters, '邮局信件', false);
+          await clearAndAdd(STORE_VR_LETTERS, data.vrLetters, '邮局信件', true);
           data.vrLetters = undefined as any;
       }, data.vrLetters?.length || 0);
       await runSection('彼方设置', data.vrSettings !== undefined, async () => {
@@ -4126,31 +4230,31 @@ export const DB = {
           (data as any).vrSignal = undefined;
       }, 1);
       await runSection('家园世界', data.worlds !== undefined, async () => {
-          await clearAndAdd(STORE_WORLDS, data.worlds, '家园世界', false);
+          await clearAndAdd(STORE_WORLDS, data.worlds, '家园世界', true);
           data.worlds = undefined as any;
       }, data.worlds?.length || 0);
       await runSection('家园演绎历史', data.worldEpisodes !== undefined, async () => {
-          await clearAndAdd(STORE_WORLD_EPISODES, data.worldEpisodes, '家园演绎历史', false);
+          await clearAndAdd(STORE_WORLD_EPISODES, data.worldEpisodes, '家园演绎历史', true);
           data.worldEpisodes = undefined as any;
       }, data.worldEpisodes?.length || 0);
       await runSection('AIRP 世界事件流', data.airpEvents !== undefined, async () => {
-          await clearAndAdd(STORE_AIRP_EVENTS, data.airpEvents, 'AIRP 世界事件流', false);
+          await clearAndAdd(STORE_AIRP_EVENTS, data.airpEvents, 'AIRP 世界事件流', true);
           data.airpEvents = undefined as any;
       }, data.airpEvents?.length || 0);
       await runSection('AIRP 世界事实/知识', data.airpWorlds !== undefined, async () => {
-          await clearAndAdd(STORE_AIRP_WORLD, data.airpWorlds, 'AIRP 世界事实/知识', false);
+          await clearAndAdd(STORE_AIRP_WORLD, data.airpWorlds, 'AIRP 世界事实/知识', true);
           data.airpWorlds = undefined as any;
       }, data.airpWorlds?.length || 0);
       await runSection('AIRP 自主转述账本', data.autonomousOutbox !== undefined, async () => {
-          await clearAndAdd(STORE_AUTONOMOUS_OUTBOX, data.autonomousOutbox, 'AIRP 自主转述账本', false);
+          await clearAndAdd(STORE_AUTONOMOUS_OUTBOX, data.autonomousOutbox, 'AIRP 自主转述账本', true);
           data.autonomousOutbox = undefined as any;
       }, data.autonomousOutbox?.length || 0);
       await runSection('AIRP 自主心跳', data.autonomousHeartbeats !== undefined, async () => {
-          await clearAndAdd(STORE_AUTONOMOUS_HEARTBEATS, data.autonomousHeartbeats, 'AIRP 自主心跳', false);
+          await clearAndAdd(STORE_AUTONOMOUS_HEARTBEATS, data.autonomousHeartbeats, 'AIRP 自主心跳', true);
           data.autonomousHeartbeats = undefined as any;
       }, data.autonomousHeartbeats?.length || 0);
       await runSection('AIRP 自主工作流记录', data.autonomyWorkflowPlans !== undefined, async () => {
-          await clearAndAdd(STORE_AUTONOMY_WORKFLOW_PLANS, data.autonomyWorkflowPlans, 'AIRP 自主工作流记录', false);
+          await clearAndAdd(STORE_AUTONOMY_WORKFLOW_PLANS, data.autonomyWorkflowPlans, 'AIRP 自主工作流记录', true);
           data.autonomyWorkflowPlans = undefined as any;
       }, data.autonomyWorkflowPlans?.length || 0);
       await runSection('家园本机配置', (data as any).worldHomeLocal !== undefined, async () => {
@@ -4183,24 +4287,28 @@ export const DB = {
           await importDesktopSkinLocal((data as any).desktopSkinLocal); // 界面配色 + 看板 banner（data URL→本机 blob）
           (data as any).desktopSkinLocal = undefined;
       }, 1);
+      await runSection('设备本地偏好', (data as any).deviceLocalPrefs !== undefined, async () => {
+          await importDeviceLocalPrefs((data as any).deviceLocalPrefs); // 按角色看板图/文字色、假摄像头图、番茄钟偏好
+          (data as any).deviceLocalPrefs = undefined;
+      }, 1);
       await runSection('歌曲', data.songs !== undefined, async () => {
-          await clearAndAdd(STORE_SONGS, data.songs, '歌曲', false);
+          await clearAndAdd(STORE_SONGS, data.songs, '歌曲', true);
           data.songs = undefined as any;
       }, data.songs?.length || 0);
       await runSection('练习本', data.quizSessions !== undefined, async () => {
-          await clearAndAdd(STORE_QUIZZES, data.quizSessions, '练习本', false);
+          await clearAndAdd(STORE_QUIZZES, data.quizSessions, '练习本', true);
           data.quizSessions = undefined as any;
       }, data.quizSessions?.length || 0);
       await runSection('塔罗', data.tarotReadings !== undefined, async () => {
-          await clearAndAdd(STORE_TAROT_READINGS, data.tarotReadings, '塔罗', false);
+          await clearAndAdd(STORE_TAROT_READINGS, data.tarotReadings, '塔罗', true);
           data.tarotReadings = undefined as any;
       }, data.tarotReadings?.length || 0);
       await runSection('购物订单', data.shoppingOrders !== undefined, async () => {
-          await clearAndAdd(STORE_SHOPPING_ORDERS, data.shoppingOrders, '购物订单', false);
+          await clearAndAdd(STORE_SHOPPING_ORDERS, data.shoppingOrders, '购物订单', true);
           data.shoppingOrders = undefined as any;
       }, data.shoppingOrders?.length || 0);
       await runSection('攻略本', data.guidebookSessions !== undefined, async () => {
-          await clearAndAdd(STORE_GUIDEBOOK, data.guidebookSessions, '攻略本', false);
+          await clearAndAdd(STORE_GUIDEBOOK, data.guidebookSessions, '攻略本', true);
           data.guidebookSessions = undefined as any;
       }, data.guidebookSessions?.length || 0);
       await runSection('定时消息', data.scheduledMessages !== undefined, async () => {
@@ -4223,11 +4331,11 @@ export const DB = {
           data.bankTransactions = undefined as any;
       }, data.bankTransactions?.length || 0);
       await runSection('小红书活动', data.xhsActivities !== undefined, async () => {
-          await clearAndAdd(STORE_XHS_ACTIVITIES, data.xhsActivities, '小红书活动', false);
+          await clearAndAdd(STORE_XHS_ACTIVITIES, data.xhsActivities, '小红书活动', true);
           data.xhsActivities = undefined as any;
       }, data.xhsActivities?.length || 0);
       await runSection('角色小红书主页', data.xhsOwnedPosts !== undefined, async () => {
-          await clearAndAdd(STORE_XHS_OWNED_POSTS, data.xhsOwnedPosts, '角色小红书主页', false);
+          await clearAndAdd(STORE_XHS_OWNED_POSTS, data.xhsOwnedPosts, '角色小红书主页', true);
           data.xhsOwnedPosts = undefined as any;
       }, data.xhsOwnedPosts?.length || 0);
       await runSection('小红书图库', data.xhsStockImages !== undefined, async () => {
@@ -4245,6 +4353,7 @@ export const DB = {
               data.memoryVectors = undefined as any;
               return;
           }
+          assertValidStoreItems('memory_vectors', data.memoryVectors, '记忆向量');
           await clearStore('memory_vectors');
           const CHUNK_SIZE = 50;
           const total = data.memoryVectors.length;
@@ -4296,23 +4405,23 @@ export const DB = {
 
       // 角色日程表（每日日程 + 意识流）
       await runSection('每日程', data.dailySchedules !== undefined, async () => {
-          await clearAndAdd(STORE_DAILY_SCHEDULE, data.dailySchedules, '每日程', false);
+          await clearAndAdd(STORE_DAILY_SCHEDULE, data.dailySchedules, '每日程', true);
           data.dailySchedules = undefined as any;
       }, data.dailySchedules?.length || 0);
 
       // 手账（跨角色聚合留痕本）
       await runSection('手账', data.handbooks !== undefined, async () => {
-          await clearAndAdd(STORE_HANDBOOK, data.handbooks, '手账', false);
+          await clearAndAdd(STORE_HANDBOOK, data.handbooks, '手账', true);
           data.handbooks = undefined as any;
       }, data.handbooks?.length || 0);
 
       // 手账 Tracker（健康/生活打卡引擎）
       await runSection('打卡项目', data.trackers !== undefined, async () => {
-          await clearAndAdd(STORE_TRACKERS, data.trackers, '打卡项目', false);
+          await clearAndAdd(STORE_TRACKERS, data.trackers, '打卡项目', true);
           data.trackers = undefined as any;
       }, data.trackers?.length || 0);
       await runSection('打卡记录', data.trackerEntries !== undefined, async () => {
-          await clearAndAdd(STORE_TRACKER_ENTRIES, data.trackerEntries, '打卡记录', false);
+          await clearAndAdd(STORE_TRACKER_ENTRIES, data.trackerEntries, '打卡记录', true);
           data.trackerEntries = undefined as any;
       }, data.trackerEntries?.length || 0);
 
@@ -4336,17 +4445,17 @@ export const DB = {
           data.hotNewsSnapshots = undefined as any;
       }, data.hotNewsSnapshots?.length || 0);
 
-      // 提示词段落预设（Preset App）。无图片素材，restoreAssets=false；clear-and-add
-      // 与导出端 store 全量快照语义一致。
+      // 提示词段落预设（Preset App）。clear-and-add 与导出端 store 全量快照语义一致；
+      // 导出端不在 noImageStores，按统一口径允许 beforeWrite 还原素材引用。
       await runSection('提示词预设', data.promptPresets !== undefined, async () => {
-          await clearAndAdd(STORE_PROMPT_PRESETS, data.promptPresets, '提示词预设', false);
+          await clearAndAdd(STORE_PROMPT_PRESETS, data.promptPresets, '提示词预设', true);
           data.promptPresets = undefined as any;
       }, data.promptPresets?.length || 0);
 
       // 预设套组（v78 Preset Kit）。旧备份无此二字段时走迁移兜底：按导入的
       // promptPresets 行生成「默认预设」套组（幂等门保证新包不重复建）。
       await runSection('预设套组', data.presetPacks !== undefined, async () => {
-          await clearAndAdd(STORE_PRESET_PACKS, data.presetPacks, '预设套组', false);
+          await clearAndAdd(STORE_PRESET_PACKS, data.presetPacks, '预设套组', true);
           data.presetPacks = undefined as any;
       }, data.presetPacks?.length || 0);
       await runSection('预设套组指针', data.activePresetPackId !== undefined, async () => {
@@ -4360,7 +4469,7 @@ export const DB = {
           data.activePresetPackId = undefined as any;
       }, data.activePresetPackId ? 1 : 0);
       await runSection('正则脚本', data.presetRegexes !== undefined, async () => {
-          await clearAndAdd(STORE_PRESET_REGEXES, data.presetRegexes, '正则脚本', false);
+          await clearAndAdd(STORE_PRESET_REGEXES, data.presetRegexes, '正则脚本', true);
           data.presetRegexes = undefined as any;
       }, data.presetRegexes?.length || 0);
       {
@@ -4374,7 +4483,7 @@ export const DB = {
           data.pixelHomeAssets = undefined as any;
       }, data.pixelHomeAssets?.length || 0);
       await runSection('像素小屋布局', data.pixelHomeLayouts !== undefined, async () => {
-          await clearAndAdd('pixel_home_layouts', data.pixelHomeLayouts, '像素小屋布局', false);
+          await clearAndAdd('pixel_home_layouts', data.pixelHomeLayouts, '像素小屋布局', true);
           data.pixelHomeLayouts = undefined as any;
       }, data.pixelHomeLayouts?.length || 0);
 

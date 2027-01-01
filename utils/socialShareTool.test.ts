@@ -545,6 +545,22 @@ describe('read_share_excerpts · 预算（单次/轮次/并发）', () => {
     expect(second.outcome.ok).toBe(false);
     expect(second.outcome.code).toBe('TURN_BUDGET_EXHAUSTED');
   });
+
+  it('模型自报的 maxTokens 低于下限时抬到 minGrantTokens，而不是误判预算耗尽', async () => {
+    const budget = new ShareExcerptBudget();
+    const res = budget.reserve(200);
+    expect(res.ok).toBe(true);
+    if (res.ok) expect(res.grant).toBe(SHARE_EXCERPT_LIMITS.minGrantTokens);
+
+    const { calls } = stubShareServer();
+    const turn = makeTurn();
+    const { outcome } = await runToolCall(turn, { shareRef: SHARE_REF, fields: ['transcript'], maxTokens: 200 }, 'call_1');
+    expect(outcome.ok).toBe(true);
+    expect(outcome.code).toBe('OK');
+    expect(calls).toHaveLength(1);
+    expect(calls[0].body.maxTokens).toBeGreaterThanOrEqual(1);
+    expect(outcome.chargedTokens).toBeLessThanOrEqual(SHARE_EXCERPT_LIMITS.minGrantTokens);
+  });
 });
 
 describe('read_share_excerpts · 权限与入参边界', () => {

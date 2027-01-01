@@ -206,15 +206,23 @@ export function HalloweenHunt({
         stateRef.current = r.state;
         setSlot((s) => ({ ...s, status: 'ok', raw: s.raw, state: r.state }));
       } else if (r.error === 'not-collectible') {
-        setNotice(
-          cur.collected.includes(spot) ? '这个已经收集过啦' : '活动未开始或已结束',
-        );
+        // 竞态（同一颗糖连点）：前一次成功可能已被租约丢弃，但锁内结果带着
+        // 盘上最新态；据它回写并区分“已收集过”与活动不可用，避免 UI 永远 0/6。
+        const collected = r.state.collected.includes(spot);
+        stateRef.current = r.state;
+        setSlot((s) => ({
+          ...s,
+          status: collected ? 'ok' : s.status,
+          state: r.state,
+        }));
+        setNotice(collected ? '这个已经收集过啦' : '活动未开始或已结束');
       } else if (r.error === 'already-claimed') {
         stateRef.current = r.state;
         setSlot((s) => ({ ...s, status: 'ok', state: r.state }));
         setNotice('已经领取过啦，不会重复发放');
       } else if (r.error === 'corrupt-blocked') {
-        setSlot((s) => ({ ...s, status: 'corrupt' }));
+        // 回写损坏原始字节：onRecover 用 slot.raw 作为 expectedRaw，缺了它第一次必失败。
+        setSlot((s) => ({ ...s, status: 'corrupt', raw: r.raw ?? null }));
         setNotice('存档已损坏，未覆写。请用下方恢复按钮处理');
       } else if (r.error === 'read-error') {
         setSlot((s) => ({ ...s, status: 'read-error' }));

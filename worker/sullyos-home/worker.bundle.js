@@ -2,10 +2,19 @@
 
 // worker/sullyos-home/src/auth.ts
 function checkAuth(req, env) {
-  const token = env.AMSG_CLIENT_TOKEN;
-  if (!token) return true;
+  const token = String(env?.AMSG_CLIENT_TOKEN ?? "").trim();
+  if (!token) {
+    if (String(env?.SULLYOS_HOME_ALLOW_ANONYMOUS ?? "").trim().toLowerCase() === "true") return { ok: true };
+    return {
+      ok: false,
+      status: 503,
+      error: "unauthorized",
+      hint: "AMSG_CLIENT_TOKEN not configured (fail-closed); set SULLYOS_HOME_ALLOW_ANONYMOUS=true only for local dev"
+    };
+  }
   const h = req.headers.get("x-client-token") ?? req.headers.get("authorization")?.replace(/^Bearer\s+/i, "");
-  return h === token;
+  if ((h ?? "").trim() === token) return { ok: true };
+  return { ok: false, status: 401, error: "unauthorized" };
 }
 
 // worker/sullyos-home/src/store.ts
@@ -115,7 +124,12 @@ var src_default = {
     if (url.pathname === "/home/health")
       return Response.json({ ok: true, version: "home-0.1" });
     const authed = checkAuth(req, env);
-    if (!authed) return Response.json({ error: "unauthorized" }, { status: 401 });
+    if (!authed.ok) {
+      return Response.json(
+        authed.hint ? { error: authed.error, hint: authed.hint } : { error: authed.error },
+        { status: authed.status }
+      );
+    }
     if (url.pathname === "/home/stats" && req.method === "GET") {
       const db = env.DB;
       const count = async (t) => await db.prepare(`SELECT COUNT(*) AS n FROM ${t}`).first();

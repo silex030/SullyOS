@@ -26,6 +26,7 @@
 // | emojis 表 | url（表情库；http 外链不是令牌，一并逐字吐过去也无妨） | 分页逐行 |
 // | cc_custom_parts 表 | src / shadowSrc | 分页逐行 |
 // | songs 表 | coverImage | 分页逐行 |
+// | courses 表 | rawHtml（EPUB 内嵌图令牌）/ coverImageRef（封面令牌） | 分页逐行 |
 // | gallery 表 | url | 分页逐行 |
 // | assets 表 | wallpaper / lock_wallpaper / wallpaper_user_backup / icon_* /
 // |           | appearance_preset_*（JSON）/ room_custom_assets_list（JSON）/
@@ -57,9 +58,9 @@ import { DB } from './db';
 import { blobStore } from './blobStore';
 import { tryAcquireMaintenanceLock, releaseMaintenanceLock, currentMaintenanceHolder } from './maintenanceLock';
 
-// 引用面里的 17 张表。名字与 db.ts 的 STORE_* 常量值一一对应
-// （STORE_CHARACTERS / STORE_MESSAGES / STORE_CC_PARTS / STORE_SONGS / STORE_GALLERY /
-//   STORE_ASSETS / STORE_THEMES / STORE_EMOJIS / STORE_USER / STORE_SOCIAL_POSTS /
+// 引用面里的 18 张表。名字与 db.ts 的 STORE_* 常量值一一对应
+// （STORE_CHARACTERS / STORE_MESSAGES / STORE_CC_PARTS / STORE_SONGS / STORE_COURSES /
+//   STORE_GALLERY / STORE_ASSETS / STORE_THEMES / STORE_EMOJIS / STORE_USER / STORE_SOCIAL_POSTS /
 //   STORE_GROUPS / STORE_CHAR_GROUPS / STORE_STORY_THEATER_MASKS / STORE_BANK_DATA /
 //   STORE_GUIDEBOOK / STORE_LIFE_SIM / pixel_home_assets）。
 // 全部是 inline keyPath（都用 'id'），所以 blobDedupe 的 putStoreRows 能原样写回。
@@ -70,6 +71,7 @@ export const REF_SOURCE_STORES = [
     'messages',
     'cc_custom_parts',
     'songs',
+    'courses',
     'gallery',
     'assets',
     'themes',

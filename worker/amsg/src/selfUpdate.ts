@@ -47,6 +47,16 @@ export interface SelfUpdateEnv {
   CF_ACCOUNT_ID?: string;
   /** 可选：不配就从 workers.dev 域名反推。套了代理域名时必须配。 */
   CF_SCRIPT_NAME?: string;
+  /**
+   * 显式自更新开关（默认关）。只有值为 'true' 才允许拉取并覆盖线上代码；
+   * 避免任何拿到共享密钥的实例被远程换掉。
+   */
+  AMSG_SELF_UPDATE_ENABLED?: string;
+  /**
+   * 可选：期望的新 bundle SHA-256（64 位十六进制，可带 sha256: 前缀）。
+   * 配了就强制匹配，不匹配拒绝覆盖。
+   */
+  AMSG_SELF_UPDATE_SHA256?: string;
 }
 
 export interface SelfUpdateResult {
@@ -191,12 +201,15 @@ async function locateScript(
 }
 
 /** 取回最新成品包，并确认它确实是 amsg 的 worker 而不是一张错误页。 */
-async function fetchLatestBundle(): Promise<
-  { ok: true; code: string } | { ok: false; message: string }
-> {
+async function fetchLatestBundle(
+  expectedSha256?: string,
+): Promise<{ ok: true; code: string } | { ok: false; message: string }> {
   let res: Response;
   try {
-    res = await fetch(BUNDLE_URL, { headers: { 'User-Agent': 'sullyos-amsg-self-update' } });
+    res = await fetch(BUNDLE_URL, {
+      headers: { 'User-Agent': 'sullyos-amsg-self-update' },
+      signal: AbortSignal.timeout(30000),
+    });
   } catch (err) {
     return { ok: false, message: `取不到最新代码：${(err as Error).message}` };
   }
@@ -209,6 +222,15 @@ async function fetchLatestBundle(): Promise<
   }
   if (!code.includes(BUNDLE_FINGERPRINT)) {
     return { ok: false, message: '取回来的文件不像 amsg 的 worker 代码，没有覆盖，当前版本不动。' };
+  }
+  if (expectedSha256) {
+    const actual = await sha256Hex(code);
+    if (actual !== expectedSha256) {
+      return {
+        ok: false,
+        message: `取回来的文件 SHA-256 与 AMSG_SELF_UPDATE_SHA256 不匹配（实际 ${actual.slice(0, 12)}…），没有覆盖，当前版本不动。`,
+      };
+    }
   }
   return { ok: true, code };
 }
@@ -294,6 +316,13 @@ export async function handleSelfUpdate(
   request: Request,
   env: SelfUpdateEnv,
 ): Promise<SelfUpdateResult> {
+  // ⓪ 自更新默认关闭：显式开关打开才允许覆盖线上代码。
+  if (String(env.AMSG_SELF_UPDATE_ENABLED ?? '').trim().toLowerCase() !== 'true') {
+    return fail(
+      'SELF_UPDATE_DISABLED',
+      '自更新默认关闭：给这个 Worker 加 AMSG_SELF_UPDATE_ENABLED=true 才允许覆盖线上代码。',
+    );
+  }
   // ① 没设共享密钥的实例一律不给自更新：那种实例的地址等于全公开，
   //    留这个口子相当于谁都能让别人的后端重新部署一次。
   const serverToken = env.AMSG_SERVER_TOKEN?.trim();
@@ -317,6 +346,11 @@ export async function handleSelfUpdate(
     );
   }
 
+  const pinRaw = String(env.AMSG_SELF_UPDATE_SHA256 ?? '').trim().toLowerCase().replace(/^sha256:/, '');
+  if (pinRaw && !/^[0-9a-f]{64}$/.test(pinRaw)) {
+    return fail('SELF_UPDATE_PIN_INVALID', 'AMSG_SELF_UPDATE_SHA256 必须是 64 位十六进制 SHA-256。');
+  }
+
   const scriptName = resolveScriptName(env, request.url);
   if (!scriptName) {
     return fail(
@@ -333,7 +367,7 @@ export async function handleSelfUpdate(
   const settings = { result: located.settings };
 
   // ③ 新代码先拿到手并验明正身，再碰线上的东西。
-  const bundle = await fetchLatestBundle();
+  const bundle = await fetchLatestBundle(pinRaw || undefined);
   if (!bundle.ok) return fail('BUNDLE_INVALID', bundle.message);
 
   // 密钥的名字要到运行时才知道（读回来的 binding 列表说了算），所以这里按名取值，
